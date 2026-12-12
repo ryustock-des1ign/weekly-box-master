@@ -1,0 +1,11 @@
+pykrx
+finance-datareader
+pandas
+numpy
+pyarrow
+matplotlib
+pytest
+tabulate
+lxml
+beautifulsoup4
+requests
