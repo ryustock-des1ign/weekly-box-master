@@ -32,6 +32,18 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Download data_cache
+        run: |
+          mkdir -p data_cache tmp_cache reports logs
+          curl -fL -o data_cache.zip "https://github.com/${{ github.repository }}/releases/download/v1-cache/data_cache.zip"
+          unzip -q data_cache.zip -d tmp_cache
+          if [ -d tmp_cache/data_cache ]; then
+            mv tmp_cache/data_cache/* data_cache/
+          else
+            mv tmp_cache/* data_cache/
+          fi
+          rm -rf tmp_cache data_cache.zip
+
       - name: Run master_dashboard.py
         run: |
           python master_dashboard.py
