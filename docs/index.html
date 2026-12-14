@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>주봉 박스상단 가상매매(모의매매) 대시보드 (2026-12-14)</title>
+<style>
+  :root {
+    --bg: #FFFFFF;
+    --border: #E2E8F0;
+    --text: #111827;
+    --muted: #475569;
+    --up: #DC2626;
+    --down: #2563EB;
+    --ok: #059669;
+    --warn: #D97706;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px; background: #FFFFFF; color: var(--text);
+    font-family: "Malgun Gothic", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 1460px; margin: 0 auto; background: #FFFFFF; }
+  header {
+    border-bottom: 2px solid #111827; padding-bottom: 12px; margin-bottom: 16px;
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 10px;
+  }
+  h1 { margin: 0; font-size: 1.5rem; color: #111827; }
+  h2 { margin: 0; font-size: 1.08rem; color: #111827; }
+  .meta { font-size: 0.83rem; color: var(--muted); margin-top: 4px; }
+  .mode-pill {
+    font-size: 0.78rem; font-weight: 700; padding: 5px 11px; border-radius: 999px;
+    background: #ECFDF5; color: #047857; border: 1px solid #A7F3D0;
+  }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .kpi { background: #FFFFFF; border: 1px solid var(--border); border-top: 3px solid #1D4ED8; border-radius: 8px; padding: 12px 14px; }
+  .kpi-lbl { font-size: 0.78rem; color: var(--muted); }
+  .kpi-val { font-size: 1.32rem; font-weight: 800; margin-top: 3px; }
+  .kpi-sub { font-size: 0.76rem; color: var(--muted); margin-top: 3px; }
+
+  .panel { background: #FFFFFF; border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px; margin-bottom: 16px; }
+  .sec-head {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;
+    padding-bottom: 9px; margin-bottom: 10px; border-bottom: 1px solid var(--border);
+  }
+  .sec-sub { font-size: 0.81rem; color: var(--muted); font-weight: 600; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.83rem; min-width: 780px; background: #FFFFFF; }
+  th, td { padding: 8px 9px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th { background: #F8FAFC; color: #334155; font-weight: 700; text-align: center; border-top: 1px solid #CBD5E1; }
+  tr:hover td { background: #F8FAFC; }
+  tr.row-skip td { background: #FFFBEB; }
+
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .ctr { text-align: center; }
+  .bold { font-weight: 700; }
+  .sub { font-size: 0.73rem; color: var(--muted); font-weight: 400; margin-top: 2px; }
+  .up { color: var(--up); }
+  .down { color: var(--down); }
+
+  .pill-ok { background: #ECFDF5; color: #047857; border: 1px solid #A7F3D0; padding: 2px 7px; border-radius: 999px; font-size: 0.73rem; font-weight: 700; }
+  .pill-wait { background: #EFF6FF; color: #1D4ED8; border: 1px solid #BFDBFE; padding: 2px 7px; border-radius: 999px; font-size: 0.73rem; font-weight: 700; }
+  .pill-muted { background: #F1F5F9; color: #475569; border: 1px solid #CBD5E1; padding: 2px 7px; border-radius: 999px; font-size: 0.73rem; font-weight: 700; }
+  .pill-buy { background: #FEE2E2; color: #B91C1C; padding: 2px 8px; border-radius: 999px; font-size: 0.73rem; font-weight: 700; }
+  .pill-sell { background: #DBEAFE; color: #1D4ED8; padding: 2px 8px; border-radius: 999px; font-size: 0.73rem; font-weight: 700; }
+  .pill-skip { background: #FEF3C7; color: #B45309; border: 1px solid #FDE68A; padding: 2px 8px; border-radius: 999px; font-size: 0.73rem; font-weight: 700; }
+  .empty-box { padding: 20px; text-align: center; color: var(--muted); background: #F8FAFC; border-radius: 8px; font-size: 0.85rem; }
+  footer { text-align: center; font-size: 0.78rem; color: var(--muted); margin-top: 18px; padding-top: 10px; border-top: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>주봉 박스상단 가상매매(모의매매) 대시보드</h1>
+      <div class="meta">
+        기준 영업일: 2026-12-14 · 생성 시각: 2026-12-14 13:38 KST · 브로커: kiwoom_mock_dry_run ·
+        원금 30,000,000원 (종목당 20%, 최대 5슬롯, 왕복비용 0.30%)
+         · B안 자동매매 · 평일 15:15 익절 감시 전용 · 모의주문로그 0건
+      </div>
+    </div>
+    <span class="mode-pill">키움 모의투자 DRY-RUN (주문 전송 생략 · https://mockapi.kiwoom.com)</span>
+  </header>
+
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-lbl">총 가상 자산 (원)</div>
+      <div class="kpi-val">50,000,000원</div>
+      <div class="kpi-sub">초기 원금 30,000,000원</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">누적 수익률 (%)</div>
+      <div class="kpi-val up">+66.67%</div>
+      <div class="kpi-sub">총 순손익 +20,000,000원</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">실현 / 평가 손익 (원)</div>
+      <div class="kpi-val ">+0원</div>
+      <div class="kpi-sub">평가손익 +0원 (보유 0종목)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">승률 · PF · MDD</div>
+      <div class="kpi-val">0.0% · PF 0.00</div>
+      <div class="kpi-sub">최대낙폭(MDD) <strong class="down">0.00%</strong> · 청산 0건</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">가용 현금 / 보유 슬롯</div>
+      <div class="kpi-val">50,000,000원</div>
+      <div class="kpi-sub">보유 슬롯 <strong>0 / 5</strong> · 시가 갭 필터 (+3.0% / -1.5%)</div>
+    </div>
+  </div>
+
+  <section class="panel">
+    <div class="sec-head">
+      <h2>1. 현재 보유 종목 (0 / 5 슬롯)</h2>
+      <span class="sec-sub">상태 파일: data/paper_positions.json</span>
+    </div>
+    <div class='empty-box'>현재 보유 중인 가상매매 포지션이 없습니다. (전액 현금 방어 상태)</div>
+  </section>
+
+  <section class="panel">
+    <div class="sec-head">
+      <h2>2. 최신 영업일 (2026-12-14) 신규 진입 / 시가 갭 보류(GAP_SKIPPED) / 청산 내역</h2>
+      <span class="sec-sub">신규 0건 · 갭보류 0건 · 청산 0건</span>
+    </div>
+    <div class='empty-box'>최신 영업일(2026-12-14) 기준 신규 진입, 시가 갭 보류, 청산 내역이 없습니다.</div>
+  </section>
+
+  
+
+  
+
+  <section class="panel">
+    <div class="sec-head">
+      <h2>3. 누적 청산 원장 최근 내역 (총 0건)</h2>
+      <span class="sec-sub">원장 파일: logs/paper_ledger_weekly.csv</span>
+    </div>
+    <div class='empty-box'>아직 청산 완료된 거래 원장(logs/paper_ledger_weekly.csv) 내역이 없습니다.</div>
+  </section>
+
+  <section class="panel">
+    <div class="sec-head">
+      <h2>4. 적용 중인 최적 매매 규칙 (config/optimal_trading_rules.json 자동 로드)</h2>
+      <span class="sec-sub">시가 갭 +3.0%↑ / -1.5%↓ 자동 보류 · 중복 종목 진입 금지</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>섹션</th><th>적용 청산 규칙</th><th>규칙 ID</th></tr></thead>
+        <tbody><tr><td class='bold'>섹션 1 · 1차 주봉 돌파</td><td>[D 시간손절 12주&lt;3%] 분할+15%/주봉UP유지</td><td class='ctr'>D_C_P15_WUP_UPEXIT_TS12W_R3</td></tr><tr><td class='bold'>섹션 2 · 일봉 눌림 반등 (모드 A)</td><td>[D 시간손절 8주&lt;0%] 주봉UP/+40%</td><td class='ctr'>D_B_WUP_TP40_TS8W_R0</td></tr><tr><td class='bold'>섹션 3 · 주봉 눌림 반등 (모드 B)</td><td>[B 구조] 주봉UP 이탈 손절 / 익절 +30%</td><td class='ctr'>B_WUP_TP30</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>weekly_box_master 가상매매 엔진 · broker_adapter.py (PaperBrokerAdapter 활성 / KiwoomApiAdapter Dry-run 분리)</footer>
+</div>
+</body>
+</html>
