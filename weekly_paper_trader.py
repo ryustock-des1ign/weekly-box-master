@@ -1080,6 +1080,8 @@ def render_paper_dashboard_html(
                 st_badge = "<span class='pill-wait'>DRY-RUN 시뮬레이션</span>"
             elif st == "DUPLICATE_BLOCKED":
                 st_badge = "<span class='pill-skip'>중복주문차단</span>"
+            elif st == "DUPLICATE_SERVER_ORDER_SKIPPED":
+                st_badge = "<span class='pill-skip'>서버중복차단</span>"
             else:
                 st_badge = f"<span class='pill-muted'>{html_lib.escape(st)}</span>"
             side_txt = "매수" if str(ko.get("side", "")).upper() == "BUY" else "매도"
@@ -2622,7 +2624,7 @@ def execute_friday_new_buys(
         fill = broker.place_order(req)
         order_logs.append(_fill_to_event_dict(fill, price=price, reason=reason, section=section))
 
-        if fill.status == "DUPLICATE_BLOCKED":
+        if fill.status in ("DUPLICATE_BLOCKED", "DUPLICATE_SERVER_ORDER_SKIPPED"):
             continue
 
         rule = trader.cfg.section_rules.get(section)

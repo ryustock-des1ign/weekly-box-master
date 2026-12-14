@@ -7,7 +7,10 @@
   3. 실행 모드 2종 분리:
      - dry-run (기본값): 모의투자 서버 잔고·시세 조회 및 수량 계산 실동작, 주문 전송 직전만 시뮬레이션 로그
      - mock-live: 모의투자 서버(mockapi.kiwoom.com)로 매수/매도 주문 전송 + 일별 멱등성 가드 적용
-  4. 중복 주문 방지: data/order_idempotency_YYYYMMDD.json 으로 (날짜, 종목코드, 매매방향) 2중 주문 차단.
+  4. 중복 주문 방지:
+     - 1차 로컬 멱등성 가드: data/order_idempotency_YYYYMMDD.json 으로 (날짜, 종목코드, 매매방향) 2중 주문 차단.
+     - 2차 키움 서버 당일 주문 내역 조회(kt00007): 주문(kt10000/kt10001) 전송 직전 서버 당일 체결·미체결 내역 대조,
+       동일 주문 존재 또는 조회 실패 시 DUPLICATE_SERVER_ORDER_SKIPPED 로 안전 차단(Fail-Closed).
 """
 
 from __future__ import annotations
@@ -140,6 +143,73 @@ def _normalize_ticker(raw: Any) -> str:
     if s.startswith("A") and len(s) >= 2:
         s = s[1:]
     return s.zfill(6) if s.isdigit() else s
+
+
+_PRICE_MATCH_TOL: float = 1e-6
+
+
+def _norm_order_date(raw: Any, default_yyyymmdd: str) -> str:
+    """주문일자 문자열을 YYYYMMDD 8자리로 정규화."""
+    digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
+    if len(digits) >= 8:
+        return digits[:8]
+    return default_yyyymmdd
+
+
+def _norm_order_no_key(raw: Any) -> str:
+    """주문번호 비교 키 정규화 (선행 0 제거, '0000000'은 빈 문자열)."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    stripped = s.lstrip("0")
+    return stripped
+
+
+def _parse_kiwoom_order_side(item: dict[str, Any]) -> str:
+    """키움 주문/체결 행에서 매매구분('BUY' | 'SELL' | '') 추출."""
+    for key in ("io_tp_nm", "ord_tp_nm", "trde_tp_nm", "side", "buy_sell_nm"):
+        text = str(item.get(key) or "").strip()
+        if not text:
+            continue
+        upper = text.upper()
+        if "매수" in text or "BUY" in upper:
+            return "BUY"
+        if "매도" in text or "SELL" in upper:
+            return "SELL"
+    sell_tp = str(item.get("sell_tp") or item.get("buy_sell_tp") or "").strip()
+    if sell_tp == "2":
+        return "BUY"
+    if sell_tp == "1":
+        return "SELL"
+    return ""
+
+
+def _is_kiwoom_cancel_or_reject_row(item: dict[str, Any]) -> bool:
+    """취소·거부 주문 행 여부 판정 (체결·미체결은 False)."""
+    for key in ("io_tp_nm", "ord_stt", "ord_stat", "mdfy_cncl_tp", "cncl_tp", "status"):
+        text = str(item.get(key) or "").strip()
+        if not text:
+            continue
+        upper = text.upper()
+        if any(tok in text for tok in ("취소", "거부")) or any(
+            tok in upper for tok in ("CANCEL", "REJECT")
+        ):
+            return True
+    return False
+
+
+def _is_kiwoom_market_order_row(item: dict[str, Any], ord_uv: float) -> bool:
+    """키움 주문/체결 행이 시장가 주문인지 판정."""
+    for key in ("trde_tp", "trde_tp_nm", "ord_tp", "order_type"):
+        text = str(item.get(key) or "").strip()
+        if not text:
+            continue
+        upper = text.upper()
+        if "시장가" in text or "MARKET" in upper or upper in ("3", "03"):
+            return True
+        if "지정가" in text or "보통" in text or "LIMIT" in upper or upper in ("0", "00"):
+            return False
+    return ord_uv <= 0.0
 
 
 def round_to_krx_tick(price: float, *, direction: str = "nearest") -> int:
@@ -301,7 +371,7 @@ class OrderFill:
     gross_amount_krw: int
     fee_amount_krw: int
     net_cash_delta_krw: int    # BUY: 음수(현금 유출), SELL: 양수(현금 유입)
-    status: str                # "FILLED" | "REJECTED" | "DRY_RUN" | "DUPLICATE_BLOCKED"
+    status: str                # "FILLED" | "REJECTED" | "DRY_RUN" | "DUPLICATE_BLOCKED" | "DUPLICATE_SERVER_ORDER_SKIPPED"
     message: str
     trade_date: str
     timestamp_kst: str
@@ -554,6 +624,7 @@ class KiwoomApiAdapter(BaseBrokerAdapter):
     ORDER_ENDPOINT = "/api/dostk/ordr"
 
     TR_DEPOSIT = "kt00001"
+    TR_DAILY_ORDERS = "kt00007"
     TR_BALANCE = "kt00018"
     TR_QUOTE = "ka10001"
     TR_DAILY_CHART = "ka10081"
@@ -1201,6 +1272,247 @@ class KiwoomApiAdapter(BaseBrokerAdapter):
         return quotes
 
     # -------------------------------------------------------------------------
+    # 3-B) 당일 서버 주문/체결 내역 조회 (kt00007) — 중복 주문 원천 차단용
+    # -------------------------------------------------------------------------
+    def get_daily_orders(
+        self,
+        trade_date: str | None = None,
+        *,
+        ticker: str = "",
+        include_cancelled: bool = False,
+        max_pages: int = 10,
+    ) -> list[dict[str, Any]]:
+        """
+        키움 모의투자 서버(mockapi.kiwoom.com) 계좌별주문체결내역상세요청(kt00007)으로
+        당일 주문/체결·미체결 내역을 조회해 정규화된 리스트로 반환한다.
+        - 기본적으로 취소·거부 주문(단일 행 취소 상태 및 원주문번호 연계 취소 포함)은 제외한다.
+        """
+        self._assert_mock_url_only()
+
+        default_ymd = self._now_fn().strftime("%Y%m%d")
+        norm_date = _norm_order_date(trade_date, default_ymd) if trade_date else default_ymd
+        norm_ticker = _normalize_ticker(ticker) if str(ticker or "").strip() else ""
+
+        raw_rows: list[dict[str, Any]] = []
+        cont_yn = "N"
+        next_key = ""
+        for _ in range(max(1, int(max_pages))):
+            payload, resp_headers = self._post_tr(
+                self.ACCOUNT_ENDPOINT,
+                self.TR_DAILY_ORDERS,
+                {
+                    "ord_dt": norm_date,
+                    "qry_tp": "1",        # 1: 주문순 (체결·미체결 전체)
+                    "stk_bond_tp": "1",   # 1: 주식
+                    "sell_tp": "0",       # 0: 전체 (1: 매도, 2: 매수)
+                    "stk_cd": "",         # 종목코드 접두어('A') 차이 방지를 위해 전체 조회 후 정규화 필터
+                    "fr_ord_no": "",
+                    "dmst_stex_tp": "KRX",
+                },
+                cont_yn=cont_yn,
+                next_key=next_key,
+            )
+            rows = (
+                payload.get("acnt_ord_cntr_prps_dtl")
+                or payload.get("acnt_ord_cntr_prst_array")
+                or payload.get("output")
+                or payload.get("orders")
+                or []
+            )
+            if isinstance(rows, list):
+                for item in rows:
+                    if isinstance(item, dict):
+                        raw_rows.append(item)
+
+            resp_cont = resp_headers.get("cont-yn", "N").strip().upper()
+            resp_next = resp_headers.get("next-key", "").strip()
+            if resp_cont != "Y" or not resp_next:
+                break
+            cont_yn = "Y"
+            next_key = resp_next
+
+        # 1단계: 별도 취소 주문 행(orig_ord_no 참조)의 취소 수량 집계
+        cancelled_qty_by_orig: dict[str, int] = {}
+        for item in raw_rows:
+            if not _is_kiwoom_cancel_or_reject_row(item):
+                continue
+            orig_key = _norm_order_no_key(item.get("orig_ord_no"))
+            if not orig_key:
+                continue
+            row_date = _norm_order_date(
+                item.get("ord_dt") or item.get("trade_date") or item.get("cntr_dt"),
+                norm_date,
+            )
+            if row_date != norm_date:
+                continue
+            c_qty = int(
+                round(
+                    _parse_kiwoom_abs_float(item.get("cnfm_qty"))
+                    or _parse_kiwoom_abs_float(item.get("cncl_qty"))
+                    or _parse_kiwoom_abs_float(item.get("ord_qty"))
+                    or 0.0
+                )
+            )
+            if c_qty > 0:
+                cancelled_qty_by_orig[orig_key] = cancelled_qty_by_orig.get(orig_key, 0) + c_qty
+
+        # 2단계: 당일 주문 정규화 및 취소 주문 필터링
+        orders: list[dict[str, Any]] = []
+        for item in raw_rows:
+            row_date = _norm_order_date(
+                item.get("ord_dt") or item.get("trade_date") or item.get("cntr_dt"),
+                norm_date,
+            )
+            if row_date != norm_date:
+                continue
+
+            code = _normalize_ticker(item.get("stk_cd") or item.get("ticker"))
+            if not code:
+                continue
+            if norm_ticker and code != norm_ticker:
+                continue
+
+            side = _parse_kiwoom_order_side(item)
+            if side not in ("BUY", "SELL"):
+                continue
+
+            ord_no = str(item.get("ord_no") or item.get("order_no") or "").strip()
+            ord_key = _norm_order_no_key(ord_no)
+            ord_qty = int(
+                round(
+                    _parse_kiwoom_abs_float(item.get("ord_qty"))
+                    or _parse_kiwoom_abs_float(item.get("qty"))
+                    or _parse_kiwoom_abs_float(item.get("cntr_qty"))
+                    or 0.0
+                )
+            )
+            cntr_qty = int(round(_parse_kiwoom_abs_float(item.get("cntr_qty")) or 0.0))
+            rem_qty = int(
+                round(
+                    _parse_kiwoom_abs_float(item.get("ord_remnq"))
+                    or _parse_kiwoom_abs_float(item.get("oso_qty"))
+                    or 0.0
+                )
+            )
+            row_cncl_qty = int(round(_parse_kiwoom_abs_float(item.get("cncl_qty")) or 0.0))
+            linked_cncl_qty = cancelled_qty_by_orig.get(ord_key, 0) if ord_key else 0
+            total_cncl_qty = max(row_cncl_qty, linked_cncl_qty)
+
+            is_cancel_row = _is_kiwoom_cancel_or_reject_row(item)
+            effective_qty = max(0, ord_qty - total_cncl_qty)
+            if cntr_qty > 0 and effective_qty < cntr_qty:
+                effective_qty = cntr_qty
+
+            is_cancelled = is_cancel_row or (ord_qty > 0 and effective_qty <= 0 and cntr_qty <= 0)
+            if is_cancelled and not include_cancelled:
+                continue
+            if ord_qty <= 0:
+                continue
+
+            ord_uv = float(
+                _parse_kiwoom_abs_float(item.get("ord_uv") or item.get("ord_pric")) or 0.0
+            )
+            cntr_uv = float(
+                _parse_kiwoom_abs_float(
+                    item.get("cntr_uv") or item.get("cntr_pric") or item.get("exec_pric")
+                )
+                or 0.0
+            )
+            is_market = _is_kiwoom_market_order_row(item, ord_uv)
+            ord_stt = str(
+                item.get("ord_stt")
+                or item.get("ord_stat")
+                or item.get("status")
+                or ("체결" if cntr_qty > 0 and rem_qty == 0 else "미체결" if rem_qty > 0 else "")
+            ).strip()
+
+            orders.append(
+                {
+                    "trade_date": row_date,
+                    "ord_no": ord_no,
+                    "ticker": code,
+                    "name": str(item.get("stk_nm") or "").strip(),
+                    "side": side,
+                    "qty": int(effective_qty if not is_cancelled else ord_qty),
+                    "ord_qty": int(ord_qty),
+                    "cntr_qty": int(cntr_qty),
+                    "rem_qty": int(rem_qty),
+                    "cancelled_qty": int(total_cncl_qty),
+                    "ord_uv": ord_uv,
+                    "cntr_uv": cntr_uv,
+                    "trde_tp": str(item.get("trde_tp") or item.get("trde_tp_nm") or "").strip(),
+                    "is_market": is_market,
+                    "ord_stt": ord_stt,
+                    "is_cancelled": is_cancelled,
+                }
+            )
+
+        return orders
+
+    @staticmethod
+    def _find_matching_server_order(
+        server_orders: Sequence[dict[str, Any]],
+        *,
+        trade_date: str,
+        ticker: str,
+        side: str,
+        qty: int,
+        price: float,
+        order_params: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """
+        당일 키움 서버 주문 내역 중 동일 주문(체결·미체결 포함, 취소 제외) 존재 여부를 판정한다.
+        일치 조건:
+          - 동일 날짜 + 동일 종목코드 + 동일 매매구분(매수/매도) + 동일 수량 + 동일 가격
+          - 지정가(LIMIT): 서버 주문도 지정가이며 주문단가(ord_uv)가 일치
+          - 시장가(MARKET): 서버 주문이 시장가이거나, 서버 주문단가(ord_uv) 또는 체결단가(cntr_uv)가 기준가와 일치
+        """
+        norm_date = _norm_order_date(trade_date, "")
+        norm_ticker = _normalize_ticker(ticker)
+        norm_side = str(side).strip().upper()
+        req_qty = int(qty)
+        req_is_market = str(order_params.get("trde_tp") or "").strip() == "3"
+        target_limit_px = (
+            _parse_kiwoom_abs_float(order_params.get("ord_uv")) or float(price)
+        )
+        req_ref_px = float(price)
+
+        for srv in server_orders:
+            if srv.get("is_cancelled", False):
+                continue
+            if norm_date and srv.get("trade_date") != norm_date:
+                continue
+            if _normalize_ticker(srv.get("ticker")) != norm_ticker:
+                continue
+            if str(srv.get("side") or "").strip().upper() != norm_side:
+                continue
+            if int(srv.get("qty") or 0) != req_qty:
+                continue
+
+            srv_is_market = bool(srv.get("is_market", False))
+            srv_ord_uv = float(srv.get("ord_uv") or 0.0)
+            srv_cntr_uv = float(srv.get("cntr_uv") or 0.0)
+
+            if not req_is_market:
+                # 지정가: 주문단가 일치
+                if (
+                    not srv_is_market
+                    and srv_ord_uv > 0.0
+                    and abs(srv_ord_uv - target_limit_px) <= _PRICE_MATCH_TOL
+                ):
+                    return srv
+            else:
+                # 시장가: 시장가 또는 기준/체결가 일치
+                if srv_is_market:
+                    return srv
+                if srv_ord_uv > 0.0 and abs(srv_ord_uv - req_ref_px) <= _PRICE_MATCH_TOL:
+                    return srv
+                if srv_cntr_uv > 0.0 and abs(srv_cntr_uv - req_ref_px) <= _PRICE_MATCH_TOL:
+                    return srv
+
+        return None
+
+    # -------------------------------------------------------------------------
     # 4) 주식 매수 / 매도 주문 전송 (kt10000 / kt10001) + 중복 주문 방지 멱등성
     # -------------------------------------------------------------------------
     def place_order(self, req: OrderRequest) -> OrderFill:
@@ -1325,6 +1637,91 @@ class KiwoomApiAdapter(BaseBrokerAdapter):
                 message=f"[장외 차단] {order_params['order_type_label']}",
                 trade_date=req.trade_date,
                 timestamp_kst=ts_now,
+                action_type=action_type,
+            )
+            self.order_history.append(fill)
+            return fill
+
+        # 서버 당일 주문/체결 내역 기반 중복 주문 원천 차단 (kt00007)
+        # - 로컬 멱등성 파일이 없는 환경(신규 GitHub Actions 러너·재기동 등)에서도 동일 주문을 원천 차단한다.
+        # - 서버 주문 내역 조회가 실패하면 안전 측(중복 방지 우선, Fail-Closed)으로 주문을 건너뛴다.
+        try:
+            server_orders = self.get_daily_orders(trade_date=req.trade_date, ticker=ticker)
+        except Exception as exc:
+            oid = f"KIWOOM-SRV-ERR-{req.trade_date.replace('-', '')}-{self._seq:04d}"
+            self._log_api(
+                "ERROR",
+                f"DUPLICATE_SERVER_ORDER_SKIPPED (서버 당일 주문내역 조회 실패 · 중복방지 안전차단): "
+                f"date={req.trade_date}, ticker={ticker}, side={side}, qty={req.qty}, "
+                f"price={req.price:.0f}, trde_tp={order_params['trde_tp']}, "
+                f"ord_uv={order_params['ord_uv']}, err={exc}",
+            )
+            fill = OrderFill(
+                order_id=oid,
+                ticker=ticker,
+                name=req.name,
+                side=side,
+                requested_qty=int(req.qty),
+                filled_qty=0,
+                fill_price=float(req.price),
+                gross_amount_krw=gross_krw,
+                fee_amount_krw=0,
+                net_cash_delta_krw=0,
+                status="DUPLICATE_SERVER_ORDER_SKIPPED",
+                message=(
+                    f"[서버 주문내역 조회 실패 · 중복방지 안전차단] "
+                    f"당일 키움 서버 주문 확인 불가로 주문 전송 생략 ({exc})"
+                ),
+                trade_date=req.trade_date,
+                timestamp_kst=ts_now,
+                action_type=action_type,
+            )
+            self.order_history.append(fill)
+            return fill
+
+        matched_srv = self._find_matching_server_order(
+            server_orders,
+            trade_date=req.trade_date,
+            ticker=ticker,
+            side=side,
+            qty=int(req.qty),
+            price=float(req.price),
+            order_params=order_params,
+        )
+        if matched_srv is not None:
+            srv_ord_no = str(matched_srv.get("ord_no") or "")
+            srv_status = str(
+                matched_srv.get("ord_stt")
+                or ("체결" if int(matched_srv.get("cntr_qty") or 0) > 0 else "미체결")
+            )
+            oid = f"KIWOOM-SRVDUP-{req.trade_date.replace('-', '')}-{srv_ord_no or f'{self._seq:04d}'}"
+            self._log_api(
+                "WARN",
+                f"DUPLICATE_SERVER_ORDER_SKIPPED: date={req.trade_date}, ticker={ticker}, side={side}, "
+                f"qty={req.qty}, price={req.price:.0f}, trde_tp={order_params['trde_tp']}, "
+                f"ord_uv={order_params['ord_uv']} | matched_ord_no={srv_ord_no}, "
+                f"srv_status={srv_status}, srv_ord_uv={matched_srv.get('ord_uv')}, "
+                f"srv_cntr_uv={matched_srv.get('cntr_uv')}, srv_is_market={matched_srv.get('is_market')}",
+            )
+            fill = OrderFill(
+                order_id=oid,
+                ticker=ticker,
+                name=req.name,
+                side=side,
+                requested_qty=int(req.qty),
+                filled_qty=0,
+                fill_price=float(req.price),
+                gross_amount_krw=gross_krw,
+                fee_amount_krw=0,
+                net_cash_delta_krw=0,
+                status="DUPLICATE_SERVER_ORDER_SKIPPED",
+                message=(
+                    f"[서버 중복 주문 차단] 당일 키움 서버 동일 주문 존재 "
+                    f"(주문번호 {srv_ord_no or 'N/A'} · 상태 {srv_status})"
+                ),
+                trade_date=req.trade_date,
+                timestamp_kst=ts_now,
+                broker_order_no=srv_ord_no,
                 action_type=action_type,
             )
             self.order_history.append(fill)
