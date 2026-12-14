@@ -1,0 +1,223 @@
+name: Weekly Box Auto Trade (Kiwoom Mock B-Plan)
+
+on:
+  # ---------------------------------------------------------------------------
+  # [안내] 먼저 수동 실행(workflow_dispatch, mode=dry-run)으로 GitHub Actions
+  # 해외 IP에서 https://mockapi.kiwoom.com 접속이 정상인지 확인해 주세요.
+  # 접속 테스트 통과 후 아래 2줄의 주석(#)만 해제하면 평일(월~금) KST 15:05에
+  # 자동 기동되어 KST 15:15 정각까지 대기 후 자동매매가 실행됩니다.
+  #   - 월~목 15:15: 보유 종목 실시간 익절 감시
+  #   - 금요일 15:15: 익절 감시 + 주봉 UP/시간손절 + 실시간 봉 결합 검색 & 신규 자동 매수
+  # ---------------------------------------------------------------------------
+  # schedule:
+  #   - cron: "05 06 * * 1-5"
+
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "실행 모드 (dry-run: 조회·계산·주문 시뮬레이션 / mock-live: 키움 모의투자 실주문)"
+        type: choice
+        default: "dry-run"
+        options:
+          - "dry-run"
+          - "mock-live"
+      skip_wait:
+        description: "true 시 15:15 KST까지 기다리지 않고 즉시 실행 (테스트용)"
+        type: boolean
+        default: true
+      force_friday:
+        description: "true 시 평일에도 금요일 15:15 매수·손절 파이프라인 강제 점검"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weekly-box-auto-trade
+  cancel-in-progress: false
+
+env:
+  # 실전 계좌(api.kiwoom.com / MODE=LIVE) 원천 차단 — 모의투자 서버 고정
+  MODE: "MOCK"
+  KIWOOM_BASE_URL: "https://mockapi.kiwoom.com"
+  KIWOOM_APP_KEY: ${{ secrets.KIWOOM_APP_KEY }}
+  KIWOOM_SECRET_KEY: ${{ secrets.KIWOOM_SECRET_KEY }}
+  KIWOOM_ACCOUNT_NO: ${{ secrets.KIWOOM_ACCOUNT_NO }}
+  PYTHONUTF8: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  TZ: "Asia/Seoul"
+
+jobs:
+  auto-trade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Restore weekly/daily data_cache (if cached on GitHub)
+        uses: actions/cache@v4
+        with:
+          path: data_cache
+          key: weekly-box-data-cache-${{ hashFiles('config.py') }}-${{ github.run_id }}
+          restore-keys: |
+            weekly-box-data-cache-${{ hashFiles('config.py') }}-
+            weekly-box-data-cache-
+
+      - name: Verify Kiwoom Mock Server Guard & Connectivity
+        run: |
+          python - <<'PY'
+          import os
+          from broker_adapter import ALLOWED_MOCK_BASE_URL, KiwoomApiAdapter, validate_mock_only_url
+
+          assert os.environ.get("MODE") == "MOCK", "MODE must be MOCK"
+          validate_mock_only_url(os.environ.get("KIWOOM_BASE_URL", ""))
+          adapter = KiwoomApiAdapter.from_env(execution_mode="dry-run")
+          print(f"[GUARD OK] server={adapter.base_url} mode={adapter.execution_mode}")
+          if not adapter.app_key or not adapter.app_secret:
+              raise SystemExit(
+                  "[ERROR] GitHub Secrets(KIWOOM_APP_KEY / KIWOOM_SECRET_KEY)가 설정되지 않았습니다."
+              )
+          auth_res = adapter.authenticate()
+          print(f"[AUTH OK] server={auth_res['server']} expires_at={auth_res.get('expires_at', '')}")
+          PY
+
+      - name: Refresh local weekly cache if stale (for Friday scan)
+        run: |
+          python - <<'PY'
+          from datetime import datetime, timedelta
+          import pandas as pd
+          from config import DATA_CACHE_DIR, DEFAULT_CONFIG, KST
+          from data_loader import (
+              find_latest_weekly_cache,
+              load_weekly_universe_cache,
+              update_weekly_cache_if_stale,
+          )
+          from universe_filter import load_live_filtered_universe
+
+          cache_path = find_latest_weekly_cache(DATA_CACHE_DIR)
+          if cache_path is None:
+              print("[INFO] data_cache 주봉 캐시 없음 — 금요일 검색 시 필요한 경우 자동 수집됩니다.")
+              raise SystemExit(0)
+
+          now_ts = pd.Timestamp(datetime.now(KST).strftime("%Y-%m-%d"))
+          this_mon = now_ts - timedelta(days=now_ts.weekday())
+          last_fri = this_mon + timedelta(days=4) - timedelta(days=7)
+
+          uni_df, _ = load_live_filtered_universe(config=DEFAULT_CONFIG, offline=False, cache_dir=DATA_CACHE_DIR)
+          weekly_all, wpath = load_weekly_universe_cache(
+              config=DEFAULT_CONFIG,
+              cache_dir=DATA_CACHE_DIR,
+              max_workers=4,
+          )
+          update_weekly_cache_if_stale(
+              weekly_all=weekly_all,
+              universe_codes=uni_df["code"].astype(str).str.zfill(6).tolist(),
+              last_completed_friday=last_fri,
+              cache_path=wpath,
+              max_workers=4,
+          )
+          print(f"[CACHE OK] 직전 확정 금요일({last_fri.strftime('%Y-%m-%d')}) 기준 최신화 점검 완료")
+          PY
+
+      - name: Run Plan B Weekly Paper / Kiwoom Mock Auto Trader
+        env:
+          INPUT_MODE: ${{ inputs.mode || 'mock-live' }}
+          INPUT_SKIP_WAIT: ${{ inputs.skip_wait }}
+          INPUT_FORCE_FRIDAY: ${{ inputs.force_friday }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          RUN_MODE="${INPUT_MODE}"
+          if [ "${EVENT_NAME}" = "schedule" ]; then
+            RUN_MODE="mock-live"
+          fi
+
+          ARGS=(--mode "${RUN_MODE}" --no-browser --max-workers 4)
+
+          if [ "${EVENT_NAME}" = "schedule" ] || [ "${INPUT_SKIP_WAIT}" != "true" ]; then
+            ARGS+=(--wait-until-1515)
+          fi
+
+          if [ "${INPUT_FORCE_FRIDAY}" = "true" ]; then
+            ARGS+=(--force-friday --ignore-time-check)
+          fi
+
+          echo "[RUN] python weekly_paper_trader.py ${ARGS[*]}"
+          python weekly_paper_trader.py "${ARGS[@]}"
+
+      - name: Sync latest report for GitHub Pages (mobile viewing)
+        if: always()
+        run: |
+          if [ -f "reports/latest_weekly_paper_report.html" ]; then
+            mkdir -p docs
+            cp "reports/latest_weekly_paper_report.html" "docs/weekly_paper_report.html"
+            if [ ! -f "docs/index.html" ]; then
+              cp "reports/latest_weekly_paper_report.html" "docs/index.html"
+            fi
+          fi
+
+      - name: Upload report and API logs as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: weekly-paper-report-${{ github.run_number }}
+          path: |
+            reports/latest_weekly_paper_report.html
+            data/paper_positions.json
+            logs/paper_ledger_weekly.csv
+            logs/kiwoom_api.log
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Commit and push updated positions, ledger, and report
+        run: |
+          if [ -f ".env" ]; then
+            echo "[SECURITY BLOCK] .env file detected in workspace — aborting commit!"
+            exit 1
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -f \
+            data/paper_positions.json \
+            logs/paper_ledger_weekly.csv \
+            reports/latest_weekly_paper_report.html
+
+          if [ -f "docs/weekly_paper_report.html" ]; then
+            git add docs/weekly_paper_report.html
+          fi
+          if [ -f "docs/index.html" ]; then
+            git add docs/index.html
+          fi
+
+          if git diff --cached --name-only | grep -qE '(^|/)\.env($|\.)'; then
+            echo "[SECURITY BLOCK] .env detected in staged files — aborting!"
+            exit 1
+          fi
+
+          if git diff --cached --quiet; then
+            echo "[INFO] 변경된 매매 상태/리포트 파일이 없어 커밋을 생략합니다."
+            exit 0
+          fi
+
+          STAMP="$(date +'%Y-%m-%d %H:%M KST')"
+          git commit -m "chore(auto-trade): update positions, ledger & report (${STAMP})"
+          git push
