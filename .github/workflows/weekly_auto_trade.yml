@@ -2,15 +2,13 @@ name: Weekly Box Auto Trade (Kiwoom Mock B-Plan)
 
 on:
   # ---------------------------------------------------------------------------
-  # [안내] 먼저 수동 실행(workflow_dispatch, mode=dry-run)으로 GitHub Actions
-  # 해외 IP에서 https://mockapi.kiwoom.com 접속이 정상인지 확인해 주세요.
-  # 접속 테스트 통과 후 아래 2줄의 주석(#)만 해제하면 평일(월~금) KST 15:05에
-  # 자동 기동되어 KST 15:15 정각까지 대기 후 자동매매가 실행됩니다.
+  # 평일(월~금) KST 15:05(UTC 06:05) 자동 기동 -> KST 15:15 정각까지 대기 후
+  # 모의투자 자동매매(--mode mock-live --wait-until-1515) 실행
   #   - 월~목 15:15: 보유 종목 실시간 익절 감시
   #   - 금요일 15:15: 익절 감시 + 주봉 UP/시간손절 + 실시간 봉 결합 검색 & 신규 자동 매수
   # ---------------------------------------------------------------------------
-  # schedule:
-  #   - cron: "05 06 * * 1-5"
+  schedule:
+    - cron: '5 6 * * 1-5'
 
   workflow_dispatch:
     inputs:
@@ -155,7 +153,7 @@ jobs:
             ARGS+=(--wait-until-1515)
           fi
 
-          if [ "${INPUT_FORCE_FRIDAY}" = "true" ]; then
+          if [ "${EVENT_NAME}" != "schedule" ] && [ "${INPUT_FORCE_FRIDAY}" = "true" ]; then
             ARGS+=(--force-friday --ignore-time-check)
           fi
 
