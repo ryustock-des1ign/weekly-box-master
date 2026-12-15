@@ -1,21 +1,21 @@
 {
   "schema_version": "1.0",
-  "updated_at_kst": "2026-12-14 17:20:01 KST",
-  "last_run_date": "2026-12-14",
-  "broker_mode": "kiwoom_mock_live",
+  "updated_at_kst": "2026-12-15 16:04:53 KST",
+  "last_run_date": "2026-12-15",
+  "broker_mode": "kiwoom_mock_dry_run",
   "live_order_blocked": true,
   "account": {
-    "initial_capital_krw": 30000000,
-    "cash_krw": 50000000,
+    "initial_capital_krw": 15000000,
+    "cash_krw": 15000000,
     "market_value_krw": 0,
-    "total_equity_krw": 50000000,
-    "total_return_pct": 66.67,
+    "total_equity_krw": 15000000,
+    "total_return_pct": 0.0,
     "realized_pnl_krw": 0,
     "unrealized_pnl_krw": 0,
     "peak_equity_krw": 50000000,
-    "mdd_pct": 0.0,
+    "mdd_pct": -70.0,
     "open_slots": 0,
-    "max_slots": 5
+    "max_slots": 2
   },
   "metrics": {
     "closed_events": 0,
@@ -25,17 +25,26 @@
     "avg_ret_pct": 0.0,
     "profit_factor": 0.0,
     "realized_pnl_krw": 0,
-    "mdd_pct": 0.0
+    "mdd_pct": -70.0
   },
   "positions": [],
   "last_day_events": {
-    "date": "2026-12-14",
-    "execution_mode": "mock-live",
+    "date": "2026-12-15",
+    "execution_mode": "dry-run",
     "friday_flow_executed": false,
     "new_entries": [],
     "gap_skipped": [],
     "exits": [],
-    "kiwoom_orders": []
+    "kiwoom_orders": [],
+    "isolation": {
+      "ledger_path": "/home/runner/work/weekly-box-master/weekly-box-master/logs/weekly_master_positions.json",
+      "strategy_budget_krw": 15000000,
+      "per_stock_budget_krw": 7500000,
+      "max_concurrent_positions": 2,
+      "account_cash_krw": 50000000,
+      "foreign_holdings_count": 0,
+      "foreign_tickers": []
+    }
   },
   "recent_gap_skipped": [],
   "equity_curve": [
@@ -52,6 +61,13 @@
       "cash_krw": 50000000,
       "positions_count": 0,
       "drawdown_pct": 0.0
+    },
+    {
+      "date": "2026-12-15",
+      "equity_krw": 15000000,
+      "cash_krw": 15000000,
+      "positions_count": 0,
+      "drawdown_pct": -70.0
     }
   ]
 }
