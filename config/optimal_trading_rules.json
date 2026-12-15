@@ -14,10 +14,10 @@
     "portfolio_slots_for_mdd": 5
   },
   "paper_trading": {
-    "initial_capital_krw": 30000000,
-    "position_weight_pct": 20.0,
-    "slot_budget_krw": 6000000,
-    "max_concurrent_positions": 5,
+    "initial_capital_krw": 15000000,
+    "position_weight_pct": 50.0,
+    "slot_budget_krw": 7500000,
+    "max_concurrent_positions": 2,
     "allow_duplicate_ticker": false,
     "round_trip_cost_pct": 0.3,
     "buy_cost_pct": 0.05,
@@ -30,8 +30,21 @@
     "broker_mode": "paper",
     "live_order_blocked": true,
     "positions_file": "data/paper_positions.json",
+    "mock_positions_file": "logs/weekly_master_positions.json",
     "ledger_file": "logs/paper_ledger_weekly.csv",
     "report_file": "reports/latest_weekly_paper_report.html"
+  },
+  "mock_trading": {
+    "strategy_id": "weekly_box_master",
+    "mode": "MOCK",
+    "base_url": "https://mockapi.kiwoom.com",
+    "live_order_blocked": true,
+    "strategy_budget_krw": 15000000,
+    "per_stock_budget_krw": 7500000,
+    "max_concurrent_positions": 2,
+    "position_weight_pct": 50.0,
+    "isolate_strategy_positions": true,
+    "positions_ledger_file": "logs/weekly_master_positions.json"
   },
   "common_failure_causes_top5": [
     {

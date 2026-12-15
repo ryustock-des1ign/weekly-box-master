@@ -1,9 +1,10 @@
 """
 주봉 박스상단(weekly_box_master) 100% 로컬 가상매매(모의매매) 엔진 + 순백색 리포트 생성기.
 
-- config/optimal_trading_rules.json 자동 로드 (초기원금 3,000만 원, 5분할 20%, 왕복비용 0.30%, 시가 갭 필터 +3.0%/-1.5%)
-- broker_adapter.py의 PaperBrokerAdapter(기본) / KiwoomApiAdapter(Dry-run 안전 가드) 분리 연동
-- 현재 보유 포지션: data/paper_positions.json
+- config/optimal_trading_rules.json 자동 로드 (전략 배정 총액 1,500만 원, 종목당 750만 원, 최대 2종목, 왕복비용 0.30%, 시가 갭 필터 +3.0%/-1.5%)
+- broker_adapter.py의 PaperBrokerAdapter(기본) / KiwoomApiAdapter(MODE=MOCK 전용 · 포지션 격리 안전 가드) 분리 연동
+- 주봉 마스터 전용 격리 포지션 장부: logs/weekly_master_positions.json
+- 가상매매 대시보드 상태: data/paper_positions.json
 - 누적 청산 원장: logs/paper_ledger_weekly.csv
 - 순백색 대시보드: reports/latest_weekly_paper_report.html
 - --replay-test: 임시 경로에서 실제 원장 오염 없이 최근 6개월 실데이터 리플레이 시뮬레이션 실행
@@ -42,11 +43,16 @@ from config import (
     DEFAULT_CONFIG,
     KST,
     LOGS_DIR,
+    MOCK_MAX_CONCURRENT_POSITIONS,
+    MOCK_PER_STOCK_BUDGET_KRW,
+    MOCK_POSITION_WEIGHT_PCT,
+    MOCK_STRATEGY_BUDGET_KRW,
     PROJECT_ROOT,
     REPORTS_DIR,
     STRATEGY_SECTION1,
     STRATEGY_SECTION2,
     STRATEGY_SECTION3,
+    WEEKLY_MASTER_POSITIONS_PATH,
     MasterConfig,
 )
 from data_loader import PARQUET_LOAD_MAX_WORKERS
@@ -62,6 +68,7 @@ from weekly_backtest_analyzer import (
 
 
 DEFAULT_POSITIONS_PATH = PROJECT_ROOT / "data" / "paper_positions.json"
+DEFAULT_MOCK_POSITIONS_PATH = WEEKLY_MASTER_POSITIONS_PATH
 DEFAULT_LEDGER_PATH = LOGS_DIR / "paper_ledger_weekly.csv"
 DEFAULT_REPORT_PATH = REPORTS_DIR / "latest_weekly_paper_report.html"
 
@@ -116,10 +123,10 @@ def _write_paper_error_log(exc: BaseException) -> Path:
 # =============================================================================
 @dataclass(frozen=True)
 class PaperTradingConfig:
-    initial_capital_krw: int = 30_000_000
-    position_weight_pct: float = 20.0
-    slot_budget_krw: int = 6_000_000
-    max_concurrent_positions: int = 5
+    initial_capital_krw: int = MOCK_STRATEGY_BUDGET_KRW
+    position_weight_pct: float = MOCK_POSITION_WEIGHT_PCT
+    slot_budget_krw: int = MOCK_PER_STOCK_BUDGET_KRW
+    max_concurrent_positions: int = MOCK_MAX_CONCURRENT_POSITIONS
     allow_duplicate_ticker: bool = False
     round_trip_cost_pct: float = 0.30
     buy_cost_pct: float = 0.05
@@ -129,7 +136,9 @@ class PaperTradingConfig:
     max_gap_down_pct: float = -1.5
     broker_mode: str = "paper"
     live_order_blocked: bool = True
+    isolate_strategy_positions: bool = True
     positions_path: Path = DEFAULT_POSITIONS_PATH
+    mock_positions_path: Path = DEFAULT_MOCK_POSITIONS_PATH
     ledger_path: Path = DEFAULT_LEDGER_PATH
     report_path: Path = DEFAULT_REPORT_PATH
     section_rules: dict[str, ExitRuleSpec] = field(default_factory=dict)
@@ -169,6 +178,7 @@ def load_paper_trading_config(
 
     raw = json.loads(rules_json_path.read_text(encoding="utf-8"))
     pt = raw.get("paper_trading", {})
+    mt = raw.get("mock_trading", {})
     gf = pt.get("entry_gap_filter", {})
 
     section_rules: dict[str, ExitRuleSpec] = {}
@@ -181,11 +191,23 @@ def load_paper_trading_config(
         p = Path(rel_or_abs)
         return p if p.is_absolute() else (PROJECT_ROOT / p)
 
+    mock_pos_raw = mt.get("positions_ledger_file") or pt.get("mock_positions_file")
     return PaperTradingConfig(
-        initial_capital_krw=int(pt.get("initial_capital_krw", 30_000_000)),
-        position_weight_pct=float(pt.get("position_weight_pct", 20.0)),
-        slot_budget_krw=int(pt.get("slot_budget_krw", 6_000_000)),
-        max_concurrent_positions=int(pt.get("max_concurrent_positions", 5)),
+        initial_capital_krw=int(
+            pt.get("initial_capital_krw", mt.get("strategy_budget_krw", MOCK_STRATEGY_BUDGET_KRW))
+        ),
+        position_weight_pct=float(
+            pt.get("position_weight_pct", mt.get("position_weight_pct", MOCK_POSITION_WEIGHT_PCT))
+        ),
+        slot_budget_krw=int(
+            pt.get("slot_budget_krw", mt.get("per_stock_budget_krw", MOCK_PER_STOCK_BUDGET_KRW))
+        ),
+        max_concurrent_positions=int(
+            pt.get(
+                "max_concurrent_positions",
+                mt.get("max_concurrent_positions", MOCK_MAX_CONCURRENT_POSITIONS),
+            )
+        ),
         allow_duplicate_ticker=bool(pt.get("allow_duplicate_ticker", False)),
         round_trip_cost_pct=float(pt.get("round_trip_cost_pct", 0.30)),
         buy_cost_pct=float(pt.get("buy_cost_pct", 0.05)),
@@ -195,7 +217,9 @@ def load_paper_trading_config(
         max_gap_down_pct=float(gf.get("max_gap_down_pct", -1.5)),
         broker_mode=str(pt.get("broker_mode", "paper")),
         live_order_blocked=bool(pt.get("live_order_blocked", True)),
+        isolate_strategy_positions=bool(mt.get("isolate_strategy_positions", True)),
         positions_path=_resolve(pt.get("positions_file"), DEFAULT_POSITIONS_PATH),
+        mock_positions_path=_resolve(mock_pos_raw, DEFAULT_MOCK_POSITIONS_PATH),
         ledger_path=_resolve(pt.get("ledger_file"), DEFAULT_LEDGER_PATH),
         report_path=_resolve(pt.get("report_file"), DEFAULT_REPORT_PATH),
         section_rules=section_rules,
@@ -537,12 +561,13 @@ class WeeklyPaperTrader:
                 if len(self.positions) >= self.cfg.max_concurrent_positions:
                     continue
 
-                # 종목당 비중 20% 배분 (초기 3,000만 원 기준 600만 원)
+                # 종목당 배분 예산 (전략 총액 1,500만 원 / 종목당 750만 원 / 최대 2종목 한도 준수)
                 est_equity = self.cash_krw + sum(
                     int(round(p.qty * float(daily_bars.get(p.ticker, {}).get("open", p.current_price))))
                     for p in self.positions.values()
                 )
-                target_budget = int(round(est_equity * (self.cfg.position_weight_pct / 100.0)))
+                weight_budget = int(round(est_equity * (self.cfg.position_weight_pct / 100.0)))
+                target_budget = min(self.cfg.slot_budget_krw, weight_budget) if self.cfg.slot_budget_krw > 0 else weight_budget
                 budget = min(self.cash_krw, target_budget)
                 unit_cost = open_px * (1.0 + self.cfg.buy_cost_pct / 100.0)
                 qty = int(budget // unit_cost) if unit_cost > 0 else 0
@@ -1082,6 +1107,10 @@ def render_paper_dashboard_html(
                 st_badge = "<span class='pill-skip'>중복주문차단</span>"
             elif st == "DUPLICATE_SERVER_ORDER_SKIPPED":
                 st_badge = "<span class='pill-skip'>서버중복차단</span>"
+            elif st == "FOREIGN_POSITION_BLOCKED":
+                st_badge = "<span class='pill-skip'>타전략격리차단</span>"
+            elif st in ("POSITION_LIMIT_BLOCKED", "BUDGET_LIMIT_BLOCKED"):
+                st_badge = "<span class='pill-skip'>한도초과차단</span>"
             else:
                 st_badge = f"<span class='pill-muted'>{html_lib.escape(st)}</span>"
             side_txt = "매수" if str(ko.get("side", "")).upper() == "BUY" else "매도"
@@ -1108,6 +1137,16 @@ def render_paper_dashboard_html(
             + "".join(ko_rows)
             + "</tbody></table></div></section>"
         )
+
+    iso_info = ev.get("isolation", {}) if isinstance(ev, dict) else {}
+    pos_file_label = (
+        f"전용 격리 장부: logs/weekly_master_positions.json"
+        if str(trader.broker.mode).startswith("kiwoom_mock")
+        else "상태 파일: data/paper_positions.json"
+    )
+    if iso_info and int(iso_info.get("foreign_holdings_count", 0) or 0) > 0:
+        f_cnt = int(iso_info["foreign_holdings_count"])
+        pos_file_label += f" · 타 전략 보유 {f_cnt}종목 격리 보호(매도 제외)"
 
     # 4) 누적 청산 원장 최근 내역 표
     led_recent = list(reversed(trader.ledger_rows[-30:]))
@@ -1272,7 +1311,7 @@ def render_paper_dashboard_html(
   <section class="panel">
     <div class="sec-head">
       <h2>1. 현재 보유 종목 ({len(trader.positions)} / {trader.cfg.max_concurrent_positions} 슬롯)</h2>
-      <span class="sec-sub">상태 파일: data/paper_positions.json</span>
+      <span class="sec-sub">{html_lib.escape(pos_file_label)}</span>
     </div>
     {positions_html}
   </section>
@@ -1875,74 +1914,155 @@ def sync_trader_with_mock_account(
     trade_date: str,
 ) -> dict[str, Any]:
     """
-    키움 모의투자 계좌의 실시간 예수금·보유 종목 잔고를 조회해
-    로컬 포지션 메타(섹션, 진입일, 주봉 UP 손절가, 분할익절 여부)와 동기화한다.
+    키움 모의투자 계좌의 실시간 예수금·보유 종목 잔고를 조회하되,
+    전용 격리 장부(logs/weekly_master_positions.json)에 등록된 weekly_box_master 종목만
+    동기화한다.
+
+    타 전략(daily_rebound_3m_scanner 등) 격리 보장:
+      - 계좌(kt00018)에 존재하더라도 weekly_master_positions.json에 미등록된 종목은
+        절대 trader.positions에 편입하지 않는다 (매도 대상 원천 제외).
+      - 동일 종목을 타 전략과 함께 보유해도 weekly_master_positions.json 수량을 초과해
+        부풀리지 않으며, 전략 배정 총액(1,500만 원) 한도 내에서 가용 예산을 산출한다.
     """
     balance = broker.get_account_balance()
-    trader.cash_krw = int(balance["cash_krw"])
+    account_cash_krw = int(balance["cash_krw"])
     live_holdings = {str(h["ticker"]).zfill(6): h for h in balance.get("holdings", [])}
 
-    # 모의계좌에 더 이상 존재하지 않는 종목은 로컬 추적에서 정리
-    for old_ticker in list(trader.positions.keys()):
-        if old_ticker not in live_holdings:
-            trader.positions.pop(old_ticker, None)
+    prev_positions = dict(trader.positions)
+    recon = broker.position_ledger.reconcile_with_account_holdings(live_holdings)
+    active_ledger = recon["active_positions"]
 
-    for ticker, h in live_holdings.items():
-        live_qty = int(h["qty"])
-        avg_px = float(h["avg_price"]) if float(h["avg_price"]) > 0 else float(h["current_price"])
-        cur_px = float(h["current_price"]) if float(h["current_price"]) > 0 else avg_px
-        if ticker in trader.positions:
-            pos = trader.positions[ticker]
-            pos.qty = live_qty
-            if avg_px > 0:
-                pos.entry_price = avg_px
-            pos.current_price = cur_px
-            pos.initial_qty = max(int(pos.initial_qty), live_qty)
-            pos.remaining_weight = round(pos.qty / max(pos.initial_qty, 1), 2)
-            pos.hold_weeks = compute_elapsed_weeks(pos.entry_date, trade_date, pos.hold_days)
-            pos.peak_high = max(float(pos.peak_high), cur_px)
-        else:
-            rule = trader.cfg.section_rules.get(STRATEGY_SECTION1)
-            ptp_px = (
-                round(avg_px * (1.0 + rule.partial_tp_pct), 2)
-                if (rule and rule.partial_tp_pct is not None and rule.partial_tp_ratio > 0)
-                else None
-            )
-            tp_px = (
-                round(avg_px * (1.0 + rule.take_profit_pct), 2)
-                if (rule and rule.take_profit_pct is not None)
-                else None
-            )
-            trader.positions[ticker] = PaperPosition(
-                ticker=ticker,
-                name=str(h.get("name", ticker)),
-                market="",
-                section=STRATEGY_SECTION1,
-                signal_date=trade_date,
-                entry_date=trade_date,
-                entry_price=avg_px,
-                initial_qty=live_qty,
-                qty=live_qty,
-                remaining_weight=1.0,
-                buy_fee_total_krw=int(round(live_qty * avg_px * (trader.cfg.buy_cost_pct / 100.0))),
-                buy_fee_remaining_krw=int(round(live_qty * avg_px * (trader.cfg.buy_cost_pct / 100.0))),
-                box_top_stop=round(avg_px * 0.85, 2),
-                partial_tp_done=False,
-                partial_tp_price=ptp_px,
-                target_tp_price=tp_px,
-                peak_high=max(avg_px, cur_px),
-                current_price=cur_px,
-                hold_days=0,
-                hold_weeks=0.0,
-                time_stop_weeks=rule.time_stop_weeks if rule else None,
-                time_stop_min_ret_pct=(
-                    round(rule.time_stop_min_ret_pct * 100.0, 2)
-                    if (rule and rule.time_stop_weeks is not None)
-                    else None
-                ),
-                rule_id=rule.rule_id if rule else "",
-            )
+    synced_positions: dict[str, PaperPosition] = {}
+    for ticker, rec in active_ledger.items():
+        owned_qty = int(rec.get("qty", 0))
+        if owned_qty <= 0:
+            continue
 
+        prev = prev_positions.get(ticker)
+        live_h = live_holdings.get(ticker, {})
+        sec = str(rec.get("section") or (prev.section if prev else STRATEGY_SECTION1) or STRATEGY_SECTION1)
+        rule = trader.cfg.section_rules.get(sec) or trader.cfg.section_rules.get(STRATEGY_SECTION1)
+
+        avg_px = float(rec.get("avg_entry_price") or 0.0)
+        if avg_px <= 0 and prev is not None and prev.entry_price > 0:
+            avg_px = float(prev.entry_price)
+        if avg_px <= 0:
+            avg_px = float(live_h.get("avg_price") or live_h.get("current_price") or 0.0)
+
+        cur_px = float(live_h.get("current_price") or rec.get("current_price") or avg_px)
+        if cur_px <= 0:
+            cur_px = avg_px
+
+        entry_date = str(rec.get("entry_date") or (prev.entry_date if prev else trade_date) or trade_date)
+        signal_date = str(rec.get("signal_date") or (prev.signal_date if prev else entry_date) or entry_date)
+        init_qty = max(
+            int(rec.get("initial_qty", owned_qty) or owned_qty),
+            int(prev.initial_qty) if prev is not None else owned_qty,
+            owned_qty,
+        )
+        buy_fee_total = int(
+            rec.get(
+                "buy_fee_total_krw",
+                prev.buy_fee_total_krw
+                if prev is not None
+                else int(round(init_qty * avg_px * (trader.cfg.buy_cost_pct / 100.0))),
+            )
+            or 0
+        )
+        buy_fee_rem = int(
+            rec.get(
+                "buy_fee_remaining_krw",
+                prev.buy_fee_remaining_krw
+                if prev is not None
+                else int(round(owned_qty * avg_px * (trader.cfg.buy_cost_pct / 100.0))),
+            )
+            or 0
+        )
+        box_top_stop = float(
+            rec.get("box_top_stop")
+            or (prev.box_top_stop if prev is not None else 0.0)
+            or round(avg_px * 0.85, 2)
+        )
+        partial_done = bool(
+            rec.get("partial_tp_done", prev.partial_tp_done if prev is not None else False)
+        )
+        ptp_px = rec.get("partial_tp_price")
+        if ptp_px is None and prev is not None:
+            ptp_px = prev.partial_tp_price
+        if ptp_px is None and rule and rule.partial_tp_pct is not None and rule.partial_tp_ratio > 0:
+            ptp_px = round(avg_px * (1.0 + rule.partial_tp_pct), 2)
+
+        tp_px = rec.get("target_tp_price")
+        if tp_px is None and prev is not None:
+            tp_px = prev.target_tp_price
+        if tp_px is None and rule and rule.take_profit_pct is not None:
+            tp_px = round(avg_px * (1.0 + rule.take_profit_pct), 2)
+
+        hold_days = int(rec.get("hold_days", prev.hold_days if prev is not None else 0) or 0)
+        hold_weeks = compute_elapsed_weeks(entry_date, trade_date, hold_days)
+        peak_high = max(
+            float(rec.get("peak_high", 0.0) or 0.0),
+            float(prev.peak_high) if prev is not None else 0.0,
+            avg_px,
+            cur_px,
+        )
+        ts_weeks = rec.get("time_stop_weeks")
+        if ts_weeks is None and prev is not None:
+            ts_weeks = prev.time_stop_weeks
+        if ts_weeks is None and rule is not None:
+            ts_weeks = rule.time_stop_weeks
+
+        ts_min_ret = rec.get("time_stop_min_ret_pct")
+        if ts_min_ret is None and prev is not None:
+            ts_min_ret = prev.time_stop_min_ret_pct
+        if ts_min_ret is None and rule is not None and rule.time_stop_weeks is not None:
+            ts_min_ret = round(rule.time_stop_min_ret_pct * 100.0, 2)
+
+        synced_positions[ticker] = PaperPosition(
+            ticker=ticker,
+            name=str(rec.get("name") or live_h.get("name") or (prev.name if prev else ticker)),
+            market=str(rec.get("market") or (prev.market if prev else "")),
+            section=sec,
+            signal_date=signal_date,
+            entry_date=entry_date,
+            entry_price=avg_px,
+            initial_qty=init_qty,
+            qty=owned_qty,
+            remaining_weight=round(owned_qty / max(init_qty, 1), 2),
+            buy_fee_total_krw=buy_fee_total,
+            buy_fee_remaining_krw=buy_fee_rem,
+            box_top_stop=box_top_stop,
+            partial_tp_done=partial_done,
+            partial_tp_price=float(ptp_px) if ptp_px is not None else None,
+            target_tp_price=float(tp_px) if tp_px is not None else None,
+            peak_high=peak_high,
+            current_price=cur_px,
+            hold_days=hold_days,
+            hold_weeks=hold_weeks,
+            time_stop_weeks=int(ts_weeks) if ts_weeks is not None else None,
+            time_stop_min_ret_pct=float(ts_min_ret) if ts_min_ret is not None else None,
+            rule_id=str(rec.get("rule_id") or (prev.rule_id if prev else "") or (rule.rule_id if rule else "")),
+        )
+
+    trader.positions = synced_positions
+
+    strategy_invested_krw = broker.position_ledger.total_invested_krw()
+    strategy_remaining_budget_krw = max(0, int(broker.strategy_budget_krw) - int(strategy_invested_krw))
+    effective_usable_cash_krw = min(account_cash_krw, strategy_remaining_budget_krw)
+    trader.cash_krw = int(effective_usable_cash_krw)
+
+    balance["account_cash_krw"] = account_cash_krw
+    balance["strategy_budget_krw"] = int(broker.strategy_budget_krw)
+    balance["per_stock_budget_krw"] = int(broker.per_stock_budget_krw)
+    balance["max_concurrent_positions"] = int(broker.max_concurrent_positions)
+    balance["strategy_invested_krw"] = int(strategy_invested_krw)
+    balance["strategy_remaining_budget_krw"] = int(strategy_remaining_budget_krw)
+    balance["effective_usable_cash_krw"] = int(effective_usable_cash_krw)
+    balance["weekly_master_positions_count"] = len(trader.positions)
+    balance["foreign_holdings"] = recon["foreign_holdings"]
+    balance["foreign_tickers"] = recon["foreign_tickers"]
+    balance["shared_tickers"] = recon["shared_tickers"]
+    balance["isolation_reconciliation"] = recon
     return balance
 
 
@@ -1969,6 +2089,15 @@ def evaluate_intraday_take_profit_orders(
         pos = trader.positions.get(ticker)
         if pos is None or pos.qty <= 0:
             continue
+        # 타 전략 포지션 격리: 전용 장부(weekly_master_positions.json) 미등록 종목은 절대 매도 금지
+        owned_qty = int(pos.qty)
+        if broker.enforce_position_isolation:
+            ledger_qty = broker.position_ledger.get_owned_qty(ticker)
+            if ledger_qty <= 0:
+                continue
+            owned_qty = min(owned_qty, ledger_qty)
+            if owned_qty <= 0:
+                continue
         q = quotes.get(ticker)
         if q and not q.get("is_halted", False) and float(q.get("close", 0.0) or 0.0) > 0:
             cur_px = float(q["close"])
@@ -1991,7 +2120,7 @@ def evaluate_intraday_take_profit_orders(
         ):
             tp1_px = pos.partial_tp_price or (pos.entry_price * (1.0 + rule.partial_tp_pct))
             if cur_px >= tp1_px * (1.0 - FP_EPS):
-                sell_qty = min(pos.qty, max(1, int(round(pos.qty * rule.partial_tp_ratio))))
+                sell_qty = min(owned_qty, max(1, int(round(owned_qty * rule.partial_tp_ratio))))
                 reason = f"1차분할익절(+{int(round(rule.partial_tp_pct * 100))}%)"
                 req = OrderRequest(
                     ticker=pos.ticker,
@@ -2014,7 +2143,7 @@ def evaluate_intraday_take_profit_orders(
                     pos.partial_tp_done = True
                 elif fill.status == "DRY_RUN":
                     simulated_partial_sold[ticker] = sell_qty
-                    if sell_qty >= pos.qty:
+                    if sell_qty >= owned_qty:
                         simulated_closed.add(ticker)
                 continue
 
@@ -2022,7 +2151,7 @@ def evaluate_intraday_take_profit_orders(
         if rule.take_profit_pct is not None:
             tp_px = pos.target_tp_price or (pos.entry_price * (1.0 + rule.take_profit_pct))
             if cur_px >= tp_px * (1.0 - FP_EPS):
-                sell_qty = int(pos.qty)
+                sell_qty = int(owned_qty)
                 reason = f"목표익절(+{int(round(rule.take_profit_pct * 100))}%)"
                 req = OrderRequest(
                     ticker=pos.ticker,
@@ -2134,6 +2263,15 @@ def evaluate_friday_stop_orders(
         pos = trader.positions.get(ticker)
         if pos is None or pos.qty <= 0:
             continue
+        # 타 전략 포지션 격리: 전용 장부(weekly_master_positions.json) 미등록 종목은 절대 매도 금지
+        owned_qty = int(pos.qty)
+        if broker.enforce_position_isolation:
+            ledger_qty = broker.position_ledger.get_owned_qty(ticker)
+            if ledger_qty <= 0:
+                continue
+            owned_qty = min(owned_qty, ledger_qty)
+            if owned_qty <= 0:
+                continue
 
         q = quotes.get(ticker)
         if q and not q.get("is_halted", False) and float(q.get("close", 0.0) or 0.0) > 0:
@@ -2171,7 +2309,7 @@ def evaluate_friday_stop_orders(
         if not stop_reason:
             continue
 
-        sell_qty = max(0, int(pos.qty) - int(partial_map.get(ticker, 0)))
+        sell_qty = max(0, int(owned_qty) - int(partial_map.get(ticker, 0)))
         if sell_qty <= 0:
             continue
 
@@ -2562,17 +2700,26 @@ def execute_friday_new_buys(
     simulated_closed: set[str] | None = None,
 ) -> dict[str, Any]:
     """
-    [금요일 15:15 이후 신규 자동 매수]
-      - 모의계좌 실제 보유 종목 수 기준 최대 5슬롯 제한 (중복 보유 제외)
-      - 종목당 목표 예산 = 총 평가자산(total_equity_krw)의 20%, 예수금 한도 내 주문 수량 산출
+    [금요일 15:15 이후 신규 자동 매수 — 전략 격리 자금 배정 기준]
+      - 전략 배정 총액: 15,000,000원 (1,500만 원)
+      - 종목당 투자금: 7,500,000원 (750만 원, 주문 수량 자동 계산)
+      - 최대 동시 보유 종목: 2종목 (750만 원 × 2 = 1,500만 원 한도 초과 시 신규 매수 차단)
+      - 보유 슬롯·투자금 집계는 오직 weekly_master_positions.json(주봉 마스터 전용 장부) 기준만 사용한다.
       - dry-run: 주문 수량·금액 계산 및 시뮬레이션 로그 기록
-      - mock-live: 키움 모의투자 서버(mockapi.kiwoom.com)로 매수 주문 전송 + 포지션 등록
+      - mock-live: 키움 모의투자 서버(mockapi.kiwoom.com)로 매수 주문 전송 + 전용 장부(logs/weekly_master_positions.json) 등록
     """
     closed_set = set(simulated_closed or set())
-    active_tickers = set(trader.positions.keys()) - closed_set
-    avail_slots = max(0, int(trader.cfg.max_concurrent_positions) - len(active_tickers))
     rem_cash = max(0, int(available_cash_krw))
-    target_budget = int(round(max(0, int(total_equity_krw)) * (trader.cfg.position_weight_pct / 100.0)))
+    max_slots = min(int(trader.cfg.max_concurrent_positions), int(broker.max_concurrent_positions))
+
+    # 전용 장부(또는 trader.positions) 기준 현재 weekly_box_master 활성 포지션 집계
+    if broker.enforce_position_isolation:
+        base_active_tickers = set(broker.position_ledger.list_positions().keys()) - closed_set
+    else:
+        base_active_tickers = set(trader.positions.keys()) - closed_set
+
+    dry_opened_tickers: set[str] = set()
+    dry_extra_invested_krw = 0
 
     ordered = sorted(
         signals,
@@ -2587,22 +2734,41 @@ def execute_friday_new_buys(
     order_logs: list[dict[str, Any]] = []
 
     for sig in ordered:
-        if avail_slots <= 0:
-            break
         ticker = str(sig["ticker"]).zfill(6)
-        if not trader.cfg.allow_duplicate_ticker and ticker in active_tickers:
-            continue
-
         price = float(sig.get("signal_close", 0.0) or 0.0)
         box_top = float(sig.get("box_top", 0.0) or 0.0)
         if price <= 0:
             continue
 
-        budget = min(rem_cash, target_budget)
-        unit_cost = price * (1.0 + trader.cfg.buy_cost_pct / 100.0)
-        qty = int(budget // unit_cost) if unit_cost > 0 else 0
-        if qty <= 0:
-            continue
+        if broker.enforce_position_isolation:
+            plan = broker.calculate_buy_order_plan(
+                ticker=ticker,
+                price=price,
+                available_cash_krw=rem_cash,
+                extra_active_tickers=dry_opened_tickers,
+                simulated_closed_tickers=closed_set,
+                extra_invested_krw=dry_extra_invested_krw,
+            )
+            if not plan["allowed"]:
+                if plan["reason_code"] in ("MAX_POSITIONS_REACHED", "STRATEGY_BUDGET_EXCEEDED"):
+                    break
+                continue
+            qty = int(plan["qty"])
+        else:
+            active_now = (set(trader.positions.keys()) - closed_set) | dry_opened_tickers
+            if len(active_now) >= max_slots:
+                break
+            if not trader.cfg.allow_duplicate_ticker and ticker in active_now:
+                continue
+            target_budget = min(
+                int(trader.cfg.slot_budget_krw),
+                int(broker.per_stock_budget_krw),
+            )
+            budget = min(rem_cash, target_budget)
+            unit_cost = price * (1.0 + trader.cfg.buy_cost_pct / 100.0)
+            qty = int(budget // unit_cost) if unit_cost > 0 else 0
+            if qty <= 0:
+                continue
 
         section = str(sig["section"])
         name = str(sig.get("name", ticker))
@@ -2624,7 +2790,13 @@ def execute_friday_new_buys(
         fill = broker.place_order(req)
         order_logs.append(_fill_to_event_dict(fill, price=price, reason=reason, section=section))
 
-        if fill.status in ("DUPLICATE_BLOCKED", "DUPLICATE_SERVER_ORDER_SKIPPED"):
+        if fill.status in (
+            "DUPLICATE_BLOCKED",
+            "DUPLICATE_SERVER_ORDER_SKIPPED",
+            "POSITION_LIMIT_BLOCKED",
+            "BUDGET_LIMIT_BLOCKED",
+            "FOREIGN_POSITION_BLOCKED",
+        ):
             continue
 
         rule = trader.cfg.section_rules.get(section)
@@ -2638,10 +2810,31 @@ def execute_friday_new_buys(
             if (rule and rule.take_profit_pct is not None)
             else None
         )
+        ts_weeks = rule.time_stop_weeks if rule else None
+        ts_min_ret = (
+            round(rule.time_stop_min_ret_pct * 100.0, 2)
+            if (rule and rule.time_stop_weeks is not None)
+            else None
+        )
+        rule_id = rule.rule_id if rule else ""
 
         if fill.status == "FILLED" and fill.filled_qty > 0:
             trader.cash_krw = max(0, trader.cash_krw + fill.net_cash_delta_krw)
             rem_cash = max(0, rem_cash + fill.net_cash_delta_krw)
+            # 전용 격리 장부(logs/weekly_master_positions.json)에 주봉 손절/익절 메타 보강 저장
+            if broker.enforce_position_isolation:
+                broker.position_ledger.update_position_meta(
+                    ticker,
+                    market=market,
+                    signal_date=trade_date,
+                    box_top_stop=box_top,
+                    partial_tp_done=False,
+                    partial_tp_price=ptp_px,
+                    target_tp_price=tp_px,
+                    time_stop_weeks=ts_weeks,
+                    time_stop_min_ret_pct=ts_min_ret,
+                    rule_id=rule_id,
+                )
             trader.positions[ticker] = PaperPosition(
                 ticker=ticker,
                 name=name,
@@ -2663,16 +2856,11 @@ def execute_friday_new_buys(
                 current_price=price,
                 hold_days=1,
                 hold_weeks=0.0,
-                time_stop_weeks=rule.time_stop_weeks if rule else None,
-                time_stop_min_ret_pct=(
-                    round(rule.time_stop_min_ret_pct * 100.0, 2)
-                    if (rule and rule.time_stop_weeks is not None)
-                    else None
-                ),
-                rule_id=rule.rule_id if rule else "",
+                time_stop_weeks=ts_weeks,
+                time_stop_min_ret_pct=ts_min_ret,
+                rule_id=rule_id,
             )
-            active_tickers.add(ticker)
-            avail_slots -= 1
+            base_active_tickers.add(ticker)
             new_entries.append(
                 {
                     "date": trade_date,
@@ -2691,9 +2879,10 @@ def execute_friday_new_buys(
                 }
             )
         elif fill.status == "DRY_RUN":
-            rem_cash = max(0, rem_cash - (fill.gross_amount_krw + fill.fee_amount_krw))
-            active_tickers.add(ticker)
-            avail_slots -= 1
+            order_cost_krw = fill.gross_amount_krw + fill.fee_amount_krw
+            rem_cash = max(0, rem_cash - order_cost_krw)
+            dry_opened_tickers.add(ticker)
+            dry_extra_invested_krw += order_cost_krw
             new_entries.append(
                 {
                     "date": trade_date,
@@ -2703,7 +2892,7 @@ def execute_friday_new_buys(
                     "name": name,
                     "entry_price": int(round(price)),
                     "qty": fill.requested_qty,
-                    "invested_krw": fill.gross_amount_krw + fill.fee_amount_krw,
+                    "invested_krw": order_cost_krw,
                     "gap_pct": 0.0,
                     "box_top_stop": int(round(box_top)),
                     "target_price": int(round(ptp_px or tp_px or 0)),
@@ -2712,10 +2901,14 @@ def execute_friday_new_buys(
                 }
             )
 
+    final_active_count = len(
+        ((set(broker.position_ledger.list_positions().keys()) if broker.enforce_position_isolation else set(trader.positions.keys())) - closed_set)
+        | dry_opened_tickers
+    )
     return {
         "new_entries": new_entries,
         "kiwoom_orders": order_logs,
-        "remaining_slots": avail_slots,
+        "remaining_slots": max(0, max_slots - final_active_count),
         "remaining_cash_krw": rem_cash,
     }
 
@@ -2731,6 +2924,7 @@ def run_plan_b_mock_session(
     rules_json_path: Path = OPTIMAL_RULES_JSON_PATH,
     cache_dir: Path = DATA_CACHE_DIR,
     positions_path: Path | None = None,
+    mock_positions_path: Path | None = None,
     ledger_path: Path | None = None,
     report_path: Path | None = None,
     open_browser: bool = False,
@@ -2740,14 +2934,16 @@ def run_plan_b_mock_session(
     scan_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
-    B안 자동매매 통합 실행기 (키움 모의투자 REST API 연동):
-      - 평일(월~금) 15:15 실행: 모의계좌 잔고 동기화 + 보유 종목 실시간 익절 감시
+    B안 자동매매 통합 실행기 (키움 모의투자 REST API 연동 · MODE=MOCK 전용):
+      - 자금 배정: 전략 총액 15,000,000원 / 종목당 7,500,000원 / 최대 동시 보유 2종목
+      - 포지션 격리: 오직 logs/weekly_master_positions.json에 등록된 주봉 마스터 종목만 관리·매도
+      - 평일(월~금) 15:15 실행: 모의계좌 잔고 동기화 + 주봉 마스터 보유 종목 실시간 익절 감시
       - 금요일(또는 주 마지막 영업일) 15:15 이후 실행:
-          1) 보유 종목 실시간 익절 감시 (섹션1 +15% 50%분할 / 섹션2 +40% / 섹션3 +30%)
-          2) 보유 종목 주봉 박스 상단선(UP) 손절 & 시간손절 (섹션1 12주<+3%, 섹션2 8주<0%)
+          1) 주봉 마스터 보유 종목 실시간 익절 감시 (섹션1 +15% 50%분할 / 섹션2 +40% / 섹션3 +30%)
+          2) 주봉 마스터 보유 종목 주봉 박스 상단선(UP) 손절 & 시간손절 (섹션1 12주<+3%, 섹션2 8주<0%)
           3) 1단계 사전 후보 당일 15:15 실시간 OHLCV 결합 -> 이번 주 주봉 완성 -> 섹션 1·2·3 검색
-          4) 모의계좌 실보유 슬롯(최대 5, 중복 제외) & 총 평가자산 20% 비중으로 신규 자동 매수
-      - 결과는 data/paper_positions.json, logs/paper_ledger_weekly.csv,
+          4) 주봉 마스터 잔여 슬롯(최대 2종목)·종목당 750만 원(총액 1,500만 원 한도)으로 신규 자동 매수
+      - 결과는 logs/weekly_master_positions.json, data/paper_positions.json, logs/paper_ledger_weekly.csv,
         순백색 대시보드 reports/latest_weekly_paper_report.html에 자동 기록.
     """
     t0 = time.perf_counter()
@@ -2760,6 +2956,7 @@ def run_plan_b_mock_session(
 
     pt_cfg = load_paper_trading_config(rules_json_path)
     p_path = positions_path or pt_cfg.positions_path
+    mp_path = mock_positions_path or pt_cfg.mock_positions_path
     l_path = ledger_path or pt_cfg.ledger_path
     r_path = report_path or pt_cfg.report_path
 
@@ -2767,17 +2964,23 @@ def run_plan_b_mock_session(
         execution_mode=norm_mode,
         buy_cost_pct=pt_cfg.buy_cost_pct,
         sell_cost_pct=pt_cfg.sell_cost_pct,
+        strategy_budget_krw=pt_cfg.initial_capital_krw,
+        per_stock_budget_krw=pt_cfg.slot_budget_krw,
+        max_concurrent_positions=pt_cfg.max_concurrent_positions,
+        position_ledger_path=mp_path,
+        enforce_position_isolation=pt_cfg.isolate_strategy_positions,
     )
+    broker.position_ledger.ensure_initialized()
     trader = WeeklyPaperTrader(pt_cfg, broker=broker)
     if p_path.exists() or l_path.exists():
         trader.load_state(positions_path=p_path, ledger_path=l_path)
 
-    # 1) 키움 모의투자 계좌 잔고·예수금 실시간 동기화
+    # 1) 키움 모의투자 계좌 잔고·예수금 실시간 동기화 (타 전략 종목 격리 보장)
     balance = sync_trader_with_mock_account(trader, broker, trade_date=trade_date)
-    total_equity_krw = int(balance["total_equity_krw"]) or trader.total_equity_krw()
-    avail_cash_krw = int(balance["cash_krw"])
+    total_equity_krw = trader.total_equity_krw()
+    avail_cash_krw = int(balance["effective_usable_cash_krw"])
 
-    # 2) 현재 보유 종목 실시간 시세 조회 (키움 모의 API ka10001)
+    # 2) 주봉 마스터 보유 종목 실시간 시세 조회 (키움 모의 API ka10001)
     held_tickers = list(trader.positions.keys())
     held_quotes = broker.get_quotes_batch(held_tickers, as_of_date=trade_date) if held_tickers else {}
 
@@ -2785,7 +2988,7 @@ def run_plan_b_mock_session(
     all_exits: list[dict[str, Any]] = []
     all_entries: list[dict[str, Any]] = []
 
-    # 3) 평일 15:15 익절 감시 (월~금 공통)
+    # 3) 평일 15:15 익절 감시 (월~금 공통 — 주봉 마스터 보유 종목 한정)
     tp_res = evaluate_intraday_take_profit_orders(
         trader,
         broker,
@@ -2811,7 +3014,7 @@ def run_plan_b_mock_session(
     }
 
     if run_friday_flow:
-        # (4-1) 주봉 UP 손절 및 시간손절
+        # (4-1) 주봉 UP 손절 및 시간손절 (주봉 마스터 보유 종목 한정)
         stop_res = evaluate_friday_stop_orders(
             trader,
             broker,
@@ -2843,16 +3046,21 @@ def run_plan_b_mock_session(
             "signals_found": len(scan_res["signals"]),
         }
 
-        # (4-3) 잔여 슬롯(최대 5)·총 평가자산 20% 비중으로 신규 매수
-        # 매도 체결로 증가한 현금 반영 (mock-live는 trader.cash_krw, dry-run은 실예수금 기준)
-        buy_cash = trader.cash_krw if norm_mode == "mock-live" else avail_cash_krw
-        buy_equity = max(total_equity_krw, trader.total_equity_krw())
+        # (4-3) 잔여 슬롯(최대 2종목)·종목당 750만 원(전략 총액 1,500만 원 한도)으로 신규 매수
+        buy_cash = (
+            min(
+                int(balance["account_cash_krw"]) + sum(int(e.get("청산가", 0)) * int(e.get("청산수량", 0)) for e in all_exits),
+                max(0, int(broker.strategy_budget_krw) - broker.position_ledger.total_invested_krw()),
+            )
+            if norm_mode == "mock-live"
+            else avail_cash_krw
+        )
         buy_res = execute_friday_new_buys(
             trader,
             broker,
             scan_res["signals"],
             trade_date=trade_date,
-            total_equity_krw=buy_equity,
+            total_equity_krw=int(broker.strategy_budget_krw),
             available_cash_krw=buy_cash,
             simulated_closed=sim_closed,
         )
@@ -2876,6 +3084,15 @@ def run_plan_b_mock_session(
         "gap_skipped": [],
         "exits": all_exits,
         "kiwoom_orders": all_kiwoom_orders,
+        "isolation": {
+            "ledger_path": str(broker.position_ledger.path),
+            "strategy_budget_krw": int(broker.strategy_budget_krw),
+            "per_stock_budget_krw": int(broker.per_stock_budget_krw),
+            "max_concurrent_positions": int(broker.max_concurrent_positions),
+            "account_cash_krw": int(balance["account_cash_krw"]),
+            "foreign_holdings_count": len(balance.get("foreign_tickers", [])),
+            "foreign_tickers": list(balance.get("foreign_tickers", [])),
+        },
     }
     if not trader.equity_curve or trader.equity_curve[-1].get("date") != trade_date:
         trader.equity_curve.append(
@@ -2907,7 +3124,7 @@ def run_plan_b_mock_session(
     html_str = render_paper_dashboard_html(
         trader,
         mode_badge=mode_badge,
-        subtitle_note=f"B안 자동매매 · {flow_txt} · 모의주문로그 {len(all_kiwoom_orders)}건",
+        subtitle_note=f"B안 자동매매 · {flow_txt} · 배정 {broker.strategy_budget_krw:,}원(종목당 {broker.per_stock_budget_krw:,}원/최대 {broker.max_concurrent_positions}종목) · 모의주문로그 {len(all_kiwoom_orders)}건",
     )
     r_path.parent.mkdir(parents=True, exist_ok=True)
     r_path.write_text(html_str, encoding="utf-8")
@@ -2927,11 +3144,13 @@ def run_plan_b_mock_session(
         "total_equity_krw": trader.total_equity_krw(),
         "cash_krw": trader.cash_krw,
         "open_positions": len(trader.positions),
+        "foreign_tickers": list(balance.get("foreign_tickers", [])),
         "new_entries_count": len(all_entries),
         "exits_count": len(all_exits),
         "kiwoom_orders": all_kiwoom_orders,
         "scan_summary": scan_summary,
         "positions_path": saved_pos,
+        "mock_positions_path": broker.position_ledger.path,
         "ledger_path": saved_led,
         "report_path": r_path,
         "elapsed_sec": elapsed,
@@ -2957,7 +3176,7 @@ def main() -> None:
     parser.add_argument("--replay-test", action="store_true", help="임시 경로에서 최근 N개월 리플레이 테스트 실행 (실제 원장 무오염)")
     parser.add_argument("--replay-months", type=int, default=6, help="리플레이 기간(개월, 기본 6)")
     parser.add_argument("--replay-from", type=str, default=None, help="리플레이 시작일(YYYY-MM-DD)")
-    parser.add_argument("--reset-clean", action="store_true", help="최신 영업일 기준으로 실제 원장/포지션을 3,000만 원 초기 상태로 리셋")
+    parser.add_argument("--reset-clean", action="store_true", help="최신 영업일 기준으로 실제 원장/포지션을 1,500만 원 초기 상태로 리셋")
     parser.add_argument("--open-browser", action="store_true", help="완료 후 reports/latest_weekly_paper_report.html 자동 오픈")
     parser.add_argument("--no-browser", action="store_true", help="브라우저 자동 오픈 생략 (테스트·배치 실행용)")
     parser.add_argument("--max-workers", type=int, default=PARQUET_LOAD_MAX_WORKERS)
@@ -3020,9 +3239,10 @@ def main() -> None:
             f"예수금 {res['cash_krw']:,}원 · 보유 {res['open_positions']}종목 · "
             f"주문로그 {len(res['kiwoom_orders'])}건 (소요 {res['elapsed_sec']}s)"
         )
-        print(f"  - 포지션: {res['positions_path']}")
-        print(f"  - 원장:   {res['ledger_path']}")
-        print(f"  - 리포트: {res['report_path']}")
+        print(f"  - 격리장부: {res['mock_positions_path']}")
+        print(f"  - 포지션:   {res['positions_path']}")
+        print(f"  - 원장:     {res['ledger_path']}")
+        print(f"  - 리포트:   {res['report_path']}")
     except Exception as exc:
         err_p = _write_paper_error_log(exc)
         print(f"[오류] {type(exc).__name__}: {exc} (로그: {err_p})", file=sys.stderr)

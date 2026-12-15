@@ -29,15 +29,16 @@ def _make_trader() -> wpt.WeeklyPaperTrader:
     return wpt.WeeklyPaperTrader(cfg)
 
 
-def test_30m_5slot_allocation_and_no_duplicate_ticker():
-    """초기 원금 3,000만 원 5분할(종목당 20%=600만 원), 최대 5종목 제한 및 중복 진입 차단 검증."""
+def test_15m_2slot_allocation_and_no_duplicate_ticker():
+    """전략 배정 총액 1,500만 원 / 종목당 750만 원(50%) / 최대 2종목 제한 및 중복 진입 차단 검증."""
     trader = _make_trader()
-    assert trader.cfg.initial_capital_krw == 30_000_000
-    assert trader.cfg.position_weight_pct == pytest.approx(20.0)
-    assert trader.cfg.max_concurrent_positions == 5
+    assert trader.cfg.initial_capital_krw == 15_000_000
+    assert trader.cfg.position_weight_pct == pytest.approx(50.0)
+    assert trader.cfg.slot_budget_krw == 7_500_000
+    assert trader.cfg.max_concurrent_positions == 2
 
-    # 6개 종목 동시 신호 + 000001 중복 신호 -> 최대 5종목만 체결
-    tickers = [f"00000{i}" for i in range(1, 7)]
+    # 4개 종목 동시 신호 + 000001 중복 신호 -> 최대 2종목만 체결
+    tickers = [f"00000{i}" for i in range(1, 5)]
     bars = {
         t: {"open": 10000.0, "high": 10200.0, "low": 9900.0, "close": 10100.0, "is_week_end": False}
         for t in tickers
@@ -59,14 +60,17 @@ def test_30m_5slot_allocation_and_no_duplicate_ticker():
     sigs.append(dict(sigs[0], section=STRATEGY_SECTION2, score=99))
 
     ev = trader.process_trading_day("2026-01-05", bars, sigs)
-    assert len(ev["new_entries"]) == 5
-    assert len(trader.positions) == 5
-    assert "000006" not in trader.positions  # 6번째 종목은 슬롯 초과로 미진입
+    assert len(ev["new_entries"]) == 2
+    assert len(trader.positions) == 2
+    assert "000003" not in trader.positions  # 3번째 종목은 2종목 한도 초과로 미진입
 
-    # 종목당 약 600만 원(매수수수료 0.05% 포함 <= 6,000,000원) 배분 확인
+    # 종목당 약 750만 원(매수수수료 0.05% 포함 <= 7,500,000원), 합계 <= 15,000,000원 확인
+    total_invested = 0
     for pos in trader.positions.values():
         invested = int(round(pos.initial_qty * pos.entry_price)) + pos.buy_fee_total_krw
-        assert 5_900_000 <= invested <= 6_000_000
+        assert 7_400_000 <= invested <= 7_500_000
+        total_invested += invested
+    assert total_invested <= 15_000_000
 
     # 익일 이미 보유 중인 000001 재신호 -> 중복 진입 차단 확인
     ev2 = trader.process_trading_day(
@@ -75,7 +79,7 @@ def test_30m_5slot_allocation_and_no_duplicate_ticker():
         [dict(sigs[0], signal_date="2026-01-05")],
     )
     assert len(ev2["new_entries"]) == 0
-    assert len(trader.positions) == 5
+    assert len(trader.positions) == 2
 
 
 def test_opening_gap_filter_plus3_and_minus1_5_skipped():
@@ -309,21 +313,31 @@ def test_weekly_paper_silent_vbs_pure_ascii_crlf_and_clean_artifacts():
     assert "Win32_Process" in text
     assert "weekly_paper_trader.py" in text
 
-    # 초기화된 실제 운영 원장·포지션·리포트 검증
+    # 초기화된 실제 운영 원장·포지션·전용 격리 장부·리포트 검증
     pos_path = PROJECT_ROOT / "data" / "paper_positions.json"
+    mock_pos_path = PROJECT_ROOT / "logs" / "weekly_master_positions.json"
     led_path = PROJECT_ROOT / "logs" / "paper_ledger_weekly.csv"
     rep_path = PROJECT_ROOT / "reports" / "latest_weekly_paper_report.html"
-    assert pos_path.exists() and led_path.exists() and rep_path.exists()
+    assert pos_path.exists() and mock_pos_path.exists() and led_path.exists() and rep_path.exists()
 
     pos_data = json.loads(pos_path.read_text(encoding="utf-8"))
-    assert pos_data["account"]["initial_capital_krw"] == 30_000_000
+    assert pos_data["account"]["initial_capital_krw"] == 15_000_000
+    assert pos_data["account"]["max_slots"] == 2
     if str(pos_data.get("broker_mode", "paper")).startswith("kiwoom_mock"):
         assert pos_data["account"]["cash_krw"] >= 0
-        assert pos_data["account"]["total_equity_krw"] > 0
+        assert pos_data["account"]["total_equity_krw"] >= 0
     else:
-        assert pos_data["account"]["cash_krw"] == 30_000_000
+        assert pos_data["account"]["cash_krw"] == 15_000_000
         assert pos_data["positions"] == []
     assert pos_data["live_order_blocked"] is True
+
+    mock_pos_data = json.loads(mock_pos_path.read_text(encoding="utf-8"))
+    assert mock_pos_data["strategy_id"] == "weekly_box_master"
+    assert mock_pos_data["mode"] == "MOCK"
+    assert mock_pos_data["base_url"] == "https://mockapi.kiwoom.com"
+    assert mock_pos_data["budget_policy"]["strategy_budget_krw"] == 15_000_000
+    assert mock_pos_data["budget_policy"]["per_stock_budget_krw"] == 7_500_000
+    assert mock_pos_data["budget_policy"]["max_concurrent_positions"] == 2
 
     led_df = pd.read_csv(led_path, encoding="utf-8-sig")
     assert list(led_df.columns) == wpt.LEDGER_COLUMNS

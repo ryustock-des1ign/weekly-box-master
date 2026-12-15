@@ -18,9 +18,11 @@ from broker_adapter import (
     OrderIdempotencyGuard,
     OrderRequest,
     RateLimiter,
+    WeeklyMasterPositionLedger,
     create_broker_adapter,
     resolve_kiwoom_order_params,
     round_to_krx_tick,
+    run_mock_self_test,
     validate_mock_only_url,
 )
 from config import (
@@ -60,13 +62,17 @@ class _FakeKiwoomSession:
         total_equity_krw: int = 30_000_000,
         holdings: list[dict[str, Any]] | None = None,
         quotes: dict[str, dict[str, Any]] | None = None,
+        daily_orders: list[dict[str, Any]] | None = None,
         fail_first_tr_401: bool = False,
+        fail_daily_orders: bool = False,
     ) -> None:
         self.deposit_krw = deposit_krw
         self.total_equity_krw = total_equity_krw
         self.holdings = holdings or []
         self.quotes = quotes or {}
+        self.daily_orders = list(daily_orders) if daily_orders else []
         self.fail_first_tr_401 = fail_first_tr_401
+        self.fail_daily_orders = fail_daily_orders
         self._did_401 = False
         self.calls: list[dict[str, Any]] = []
         self.order_seq = 0
@@ -118,6 +124,24 @@ class _FakeKiwoomSession:
                 headers={"cont-yn": "N", "next-key": ""},
             )
 
+        if api_id == "kt00007":
+            if self.fail_daily_orders:
+                return _FakeResponse(500, {"return_code": "500", "return_msg": "Daily order query failed"})
+            req_dt = str(body.get("ord_dt") or "").strip()
+            matched_rows = [
+                row
+                for row in self.daily_orders
+                if not req_dt or not row.get("ord_dt") or str(row.get("ord_dt")) == req_dt
+            ]
+            return _FakeResponse(
+                200,
+                {
+                    "return_code": "0",
+                    "acnt_ord_cntr_prps_dtl": matched_rows,
+                },
+                headers={"cont-yn": "N", "next-key": ""},
+            )
+
         if api_id == "ka10001":
             code = str(body.get("stk_cd", "")).zfill(6)
             q = self.quotes.get(code)
@@ -145,6 +169,10 @@ def _make_mock_adapter(
     *,
     execution_mode: str = "dry-run",
     now_dt: datetime | None = None,
+    enforce_position_isolation: bool = True,
+    max_concurrent_positions: int = 2,
+    strategy_budget_krw: int = 15_000_000,
+    per_stock_budget_krw: int = 7_500_000,
 ) -> KiwoomApiAdapter:
     fixed_now = now_dt or datetime(2026, 12, 11, 15, 16, 0, tzinfo=KST)  # 금요일 15:16 KST
     return KiwoomApiAdapter(
@@ -154,6 +182,11 @@ def _make_mock_adapter(
         base_url=ALLOWED_MOCK_BASE_URL,
         is_mock_server=True,
         execution_mode=execution_mode,
+        strategy_budget_krw=strategy_budget_krw,
+        per_stock_budget_krw=per_stock_budget_krw,
+        max_concurrent_positions=max_concurrent_positions,
+        position_ledger_path=tmp_path / "weekly_master_positions.json",
+        enforce_position_isolation=enforce_position_isolation,
         token_cache_path=tmp_path / "token_cache.json",
         idempotency_dir=tmp_path / "idempotency",
         error_log_path=tmp_path / "kiwoom_api.log",
@@ -391,6 +424,316 @@ def test_order_idempotency_guard_blocks_duplicate_same_day_direction(tmp_path: P
     assert adapter.idempotency_guard.is_duplicate("2026-12-11", "000660", "BUY") is False
 
 
+def test_server_daily_orders_duplicate_guard_blocks_same_and_allows_diff_price(tmp_path: Path):
+    """
+    키움 서버 당일 주문 내역(kt00007) 기반 중복 주문 원천 차단 검증:
+      1) 동일 날짜·종목·매매구분·수량·가격(체결·미체결) 존재 -> DUPLICATE_SERVER_ORDER_SKIPPED (kt10000/kt10001 미호출)
+      2) 가격이 다를 때는 허용 -> 정상 주문 전송(FILLED)
+      3) 취소 주문(단일 행 취소 + 원주문번호 연계 취소)은 제외 -> 허용(FILLED)
+      4) 시장가 주문: 서버 시장가 또는 기준/체결가 일치 시 차단, 다른 가격 지정가만 있을 때는 허용
+      5) 다른 날짜·다른 방향·다른 수량은 허용
+      6) 서버 주문 내역 조회 실패 시 안전 측(중복 방지 우선) 차단 + 명확한 로그 기록
+    """
+    # --- 1) 지정가 동일 주문(체결/미체결) 차단 + 다른 가격 허용 ---
+    session = _FakeKiwoomSession(
+        daily_orders=[
+            {
+                "ord_dt": "20261211",
+                "ord_no": "0001001",
+                "stk_cd": "A005930",
+                "stk_nm": "삼성전자",
+                "io_tp_nm": "현금매수",
+                "trde_tp": "보통",
+                "ord_qty": "10",
+                "cntr_qty": "10",
+                "ord_remnq": "0",
+                "ord_uv": "70000",
+                "cntr_uv": "70000",
+                "ord_stt": "체결",
+            },
+            {
+                "ord_dt": "20261211",
+                "ord_no": "0001002",
+                "stk_cd": "005930",
+                "stk_nm": "삼성전자",
+                "io_tp_nm": "현금매도",
+                "trde_tp": "보통",
+                "ord_qty": "5",
+                "cntr_qty": "0",
+                "ord_remnq": "5",
+                "ord_uv": "75000",
+                "cntr_uv": "0",
+                "ord_stt": "미체결",
+            },
+            # 취소 주문 (단일 행 취소 표시) -> 중복 대상에서 제외되어야 함
+            {
+                "ord_dt": "20261211",
+                "ord_no": "0001003",
+                "stk_cd": "000660",
+                "stk_nm": "SK하이닉스",
+                "io_tp_nm": "현금매수",
+                "trde_tp": "보통",
+                "ord_qty": "5",
+                "cntr_qty": "0",
+                "ord_remnq": "0",
+                "ord_uv": "200000",
+                "ord_stt": "취소",
+            },
+            # 취소 주문 (원주문 + 별도 취소주문 행 연계) -> 중복 대상에서 제외되어야 함
+            {
+                "ord_dt": "20261211",
+                "ord_no": "0001004",
+                "stk_cd": "068270",
+                "stk_nm": "셀트리온",
+                "io_tp_nm": "현금매수",
+                "trde_tp": "보통",
+                "ord_qty": "8",
+                "cntr_qty": "0",
+                "ord_remnq": "0",
+                "ord_uv": "180000",
+                "ord_stt": "접수",
+            },
+            {
+                "ord_dt": "20261211",
+                "ord_no": "0001005",
+                "orig_ord_no": "0001004",
+                "stk_cd": "068270",
+                "stk_nm": "셀트리온",
+                "io_tp_nm": "매수취소",
+                "ord_qty": "8",
+                "cnfm_qty": "8",
+                "ord_stt": "확인",
+            },
+            # 시장가 기주문 (체결가가 기준가와 약간 달라도 시장가 주문으로 일치 차단)
+            {
+                "ord_dt": "20261211",
+                "ord_no": "0001006",
+                "stk_cd": "035420",
+                "stk_nm": "NAVER",
+                "io_tp_nm": "현금매수",
+                "trde_tp": "시장가",
+                "ord_qty": "10",
+                "cntr_qty": "10",
+                "ord_remnq": "0",
+                "ord_uv": "0",
+                "cntr_uv": "200500",
+                "ord_stt": "체결",
+            },
+            # 지정가 체결 주문 (시장가 기준/체결가 일치 차단 vs 다른 가격 허용 검증용)
+            {
+                "ord_dt": "20261211",
+                "ord_no": "0001007",
+                "stk_cd": "035720",
+                "stk_nm": "카카오",
+                "io_tp_nm": "현금매도",
+                "trde_tp": "보통",
+                "ord_qty": "10",
+                "cntr_qty": "10",
+                "ord_remnq": "0",
+                "ord_uv": "50000",
+                "cntr_uv": "50000",
+                "ord_stt": "체결",
+            },
+            # 전일 주문 (날짜가 다르므로 당일 주문 차단 대상 아님)
+            {
+                "ord_dt": "20261210",
+                "ord_no": "0000999",
+                "stk_cd": "051910",
+                "stk_nm": "LG화학",
+                "io_tp_nm": "현금매수",
+                "trde_tp": "보통",
+                "ord_qty": "3",
+                "cntr_qty": "3",
+                "ord_uv": "300000",
+                "ord_stt": "체결",
+            },
+        ]
+    )
+    adapter = _make_mock_adapter(
+        tmp_path / "run1",
+        session,
+        execution_mode="mock-live",
+        enforce_position_isolation=False,
+    )
+
+    # (A) 동일 날짜·종목·매수·수량(10)·지정가(70,000) -> 서버 체결 주문 존재로 차단!
+    dup_limit_buy = OrderRequest(
+        ticker="005930",
+        name="삼성전자",
+        side="BUY",
+        qty=10,
+        price=70000.0,
+        order_type="LIMIT",
+        reason="서버 중복 차단 테스트(체결)",
+        section=STRATEGY_SECTION1,
+        trade_date="2026-12-11",
+        action_type="BUY",
+    )
+    res_dup_buy = adapter.place_order(dup_limit_buy)
+    assert res_dup_buy.status == "DUPLICATE_SERVER_ORDER_SKIPPED"
+    assert res_dup_buy.filled_qty == 0
+    assert res_dup_buy.broker_order_no == "0001001"
+    assert len([c for c in session.calls if c["api_id"] in ("kt10000", "kt10001")]) == 0
+    assert len([c for c in session.calls if c["api_id"] == "kt00007"]) == 1
+
+    # (B) 동일 날짜·종목·매도·수량(5)·지정가(75,000) -> 서버 미체결 주문 존재로 차단!
+    dup_limit_sell = OrderRequest(
+        ticker="005930",
+        name="삼성전자",
+        side="SELL",
+        qty=5,
+        price=75000.0,
+        order_type="LIMIT",
+        reason="서버 중복 차단 테스트(미체결)",
+        section=STRATEGY_SECTION1,
+        trade_date="2026-12-11",
+        action_type="PARTIAL_TP",
+    )
+    res_dup_sell = adapter.place_order(dup_limit_sell)
+    assert res_dup_sell.status == "DUPLICATE_SERVER_ORDER_SKIPPED"
+    assert res_dup_sell.filled_qty == 0
+    assert res_dup_sell.broker_order_no == "0001002"
+    assert len([c for c in session.calls if c["api_id"] in ("kt10000", "kt10001")]) == 0
+
+    # (C) 가격이 다를 때(71,000 != 70,000) -> 정상 허용(FILLED)!
+    diff_price_buy = OrderRequest(
+        ticker="005930",
+        name="삼성전자",
+        side="BUY",
+        qty=10,
+        price=71000.0,
+        order_type="LIMIT",
+        reason="가격 상이 허용 테스트",
+        section=STRATEGY_SECTION1,
+        trade_date="2026-12-11",
+        action_type="BUY",
+    )
+    res_diff_px = adapter.place_order(diff_price_buy)
+    assert res_diff_px.status == "FILLED"
+    assert res_diff_px.filled_qty == 10
+    assert len([c for c in session.calls if c["api_id"] == "kt10000"]) == 1
+
+    # (D) 취소 주문(단일 행 취소 / 원주문번호 연계 취소)은 제외 -> 정상 허용(FILLED)!
+    cancelled_single_req = OrderRequest(
+        ticker="000660",
+        name="SK하이닉스",
+        side="BUY",
+        qty=5,
+        price=200000.0,
+        order_type="LIMIT",
+        reason="취소 주문 제외 허용 테스트(단일행)",
+        section=STRATEGY_SECTION1,
+        trade_date="2026-12-11",
+        action_type="BUY",
+    )
+    assert adapter.place_order(cancelled_single_req).status == "FILLED"
+
+    cancelled_linked_req = OrderRequest(
+        ticker="068270",
+        name="셀트리온",
+        side="BUY",
+        qty=8,
+        price=180000.0,
+        order_type="LIMIT",
+        reason="취소 주문 제외 허용 테스트(원주문연계)",
+        section=STRATEGY_SECTION1,
+        trade_date="2026-12-11",
+        action_type="BUY",
+    )
+    assert adapter.place_order(cancelled_linked_req).status == "FILLED"
+
+    # (E) 시장가 주문: 서버 시장가 기주문 존재 -> 차단!
+    dup_market_buy = OrderRequest(
+        ticker="035420",
+        name="NAVER",
+        side="BUY",
+        qty=10,
+        price=200000.0,
+        order_type="MARKET",
+        reason="시장가 중복 차단 테스트",
+        section=STRATEGY_SECTION1,
+        trade_date="2026-12-11",
+        action_type="BUY",
+    )
+    res_mkt_dup = adapter.place_order(dup_market_buy)
+    assert res_mkt_dup.status == "DUPLICATE_SERVER_ORDER_SKIPPED"
+    assert res_mkt_dup.broker_order_no == "0001006"
+
+    # (F) 시장가 주문: 서버 체결가/기준가(50,000) 일치 -> 차단, 다른 가격(52,000) -> 허용!
+    dup_market_ref_sell = OrderRequest(
+        ticker="035720",
+        name="카카오",
+        side="SELL",
+        qty=10,
+        price=50000.0,
+        order_type="MARKET",
+        reason="시장가 기준가 일치 차단 테스트",
+        section=STRATEGY_SECTION1,
+        trade_date="2026-12-11",
+        action_type="FULL_EXIT",
+    )
+    assert adapter.place_order(dup_market_ref_sell).status == "DUPLICATE_SERVER_ORDER_SKIPPED"
+
+    diff_market_ref_sell = OrderRequest(
+        ticker="035720",
+        name="카카오",
+        side="SELL",
+        qty=10,
+        price=52000.0,
+        order_type="MARKET",
+        reason="시장가 기준가 상이 허용 테스트",
+        section=STRATEGY_SECTION1,
+        trade_date="2026-12-11",
+        action_type="FULL_EXIT",
+    )
+    assert adapter.place_order(diff_market_ref_sell).status == "FILLED"
+
+    # (G) 전일 주문만 존재하는 종목 -> 당일 주문 정상 허용(FILLED)!
+    prev_day_req = OrderRequest(
+        ticker="051910",
+        name="LG화학",
+        side="BUY",
+        qty=3,
+        price=300000.0,
+        order_type="LIMIT",
+        reason="전일 주문 무관 당일 허용 테스트",
+        section=STRATEGY_SECTION1,
+        trade_date="2026-12-11",
+        action_type="BUY",
+    )
+    assert adapter.place_order(prev_day_req).status == "FILLED"
+
+    # --- 2) 서버 주문 내역 조회 실패 시 안전 측(중복 방지 우선) 차단 + 명확한 로그 검증 ---
+    fail_session = _FakeKiwoomSession(fail_daily_orders=True)
+    fail_dir = tmp_path / "run_fail"
+    fail_adapter = _make_mock_adapter(
+        fail_dir,
+        fail_session,
+        execution_mode="mock-live",
+        enforce_position_isolation=False,
+    )
+    fail_res = fail_adapter.place_order(
+        OrderRequest(
+            ticker="005930",
+            name="삼성전자",
+            side="BUY",
+            qty=10,
+            price=70000.0,
+            order_type="LIMIT",
+            reason="조회 실패 안전차단 테스트",
+            section=STRATEGY_SECTION1,
+            trade_date="2026-12-11",
+            action_type="BUY",
+        )
+    )
+    assert fail_res.status == "DUPLICATE_SERVER_ORDER_SKIPPED"
+    assert fail_res.filled_qty == 0
+    assert len([c for c in fail_session.calls if c["api_id"] in ("kt10000", "kt10001")]) == 0
+    log_text = (fail_dir / "kiwoom_api.log").read_text(encoding="utf-8")
+    assert "DUPLICATE_SERVER_ORDER_SKIPPED" in log_text
+    assert "조회 실패" in log_text
+
+
 # =============================================================================
 # 4. 금요일 15:15 실시간 봉 결합 → 이번 주 주봉 완성 → 섹션 1 검색 검증
 # =============================================================================
@@ -544,49 +887,52 @@ def test_friday_1515_realtime_bar_merge_and_section1_scan(tmp_path: Path):
 
 
 # =============================================================================
-# 5. 50% 분할익절 · 주봉 UP 손절 · 시간손절 · 5슬롯 20% 매수 수량 계산 검증
+# 5. 50% 분할익절 · 주봉 UP 손절 · 시간손절 · 750만 원/2종목/타전략 격리 검증
 # =============================================================================
 def test_partial_tp50_weekly_up_stop_time_stop_and_slot_sizing(tmp_path: Path):
-    """평일 익절(50% 분할 / +40% / +30%) + 금요일 UP 손절·시간손절·5슬롯 20% 신규매수 수량 검증."""
+    """평일 익절(50% 분할 / +40% / +30%) + 타전략 격리 + 금요일 UP 손절·시간손절·750만 원/2종목 신규매수 검증."""
     pt_cfg = wpt.load_paper_trading_config()
+    assert pt_cfg.initial_capital_krw == 15_000_000
+    assert pt_cfg.slot_budget_krw == 7_500_000
+    assert pt_cfg.max_concurrent_positions == 2
 
-    # --- A. 평일(수요일 15:15) 익절 감시 검증 (신규 매수·주봉 UP 손절 미실행) ---
+    # --- A. 평일(수요일 15:15) 익절 감시 + 타 전략(단타) 종목 미매도 격리 검증 ---
     wed_now = datetime(2026, 12, 9, 15, 15, 0, tzinfo=KST)
     session_wed = _FakeKiwoomSession(
-        deposit_krw=12_000_000,
-        total_equity_krw=36_000_000,
+        deposit_krw=35_000_000,
+        total_equity_krw=50_000_000,
         holdings=[
-            # 섹션 1: +15% 도달 -> 보유 100주 중 정확히 50주(50%) 분할익절
+            # 주봉 마스터 섹션 1: +15% 도달 -> 보유 100주 중 정확히 50주(50%) 분할익절
             {"stk_cd": "000001", "stk_nm": "섹션1분할", "rmnd_qty": "100", "trde_able_qty": "100", "pur_pric": "10000", "cur_prc": "+11500", "evlt_amt": "1150000"},
-            # 섹션 2: +40% 도달 -> 보유 50주 전량익절
+            # 주봉 마스터 섹션 2: +40% 도달 -> 보유 50주 전량익절
             {"stk_cd": "000002", "stk_nm": "섹션2익절", "rmnd_qty": "50", "trde_able_qty": "50", "pur_pric": "10000", "cur_prc": "+14000", "evlt_amt": "700000"},
-            # 섹션 3: +30% 도달 -> 보유 40주 전량익절
+            # 주봉 마스터 섹션 3: +30% 도달 -> 보유 40주 전량익절
             {"stk_cd": "000003", "stk_nm": "섹션3익절", "rmnd_qty": "40", "trde_able_qty": "40", "pur_pric": "10000", "cur_prc": "+13000", "evlt_amt": "520000"},
             # 주봉 UP 아래지만 수요일이므로 손절 미실행!
             {"stk_cd": "000004", "stk_nm": "수요일UP이탈대기", "rmnd_qty": "60", "trde_able_qty": "60", "pur_pric": "10000", "cur_prc": "-9000", "evlt_amt": "540000"},
+            # 타 전략(daily_rebound_3m_scanner 단타) 보유 종목: +50% 급등해도 장부 미등록 -> 절대 매도 금지!
+            {"stk_cd": "999999", "stk_nm": "단타전략종목", "rmnd_qty": "200", "trde_able_qty": "200", "pur_pric": "10000", "cur_prc": "+15000", "evlt_amt": "3000000"},
         ],
         quotes={
             "000001": {"stk_nm": "섹션1분할", "open_pric": "11000", "high_pric": "11600", "low_pric": "10900", "cur_prc": "+11500", "trde_qty": "100000"},
             "000002": {"stk_nm": "섹션2익절", "open_pric": "13500", "high_pric": "14100", "low_pric": "13400", "cur_prc": "+14000", "trde_qty": "100000"},
             "000003": {"stk_nm": "섹션3익절", "open_pric": "12500", "high_pric": "13100", "low_pric": "12400", "cur_prc": "+13000", "trde_qty": "100000"},
             "000004": {"stk_nm": "수요일UP이탈대기", "open_pric": "9300", "high_pric": "9400", "low_pric": "8900", "cur_prc": "-9000", "trde_qty": "100000"},
+            "999999": {"stk_nm": "단타전략종목", "open_pric": "14500", "high_pric": "15200", "low_pric": "14400", "cur_prc": "+15000", "trde_qty": "200000"},
         },
     )
-    pos_path = tmp_path / "paper_positions.json"
-    led_path = tmp_path / "paper_ledger_weekly.csv"
-    rep_path = tmp_path / "report.html"
+    wed_dir = tmp_path / "wed"
+    pos_path = wed_dir / "paper_positions.json"
+    led_path = wed_dir / "paper_ledger_weekly.csv"
+    rep_path = wed_dir / "report.html"
 
-    # 초기 로컬 포지션 메타 저장
-    init_trader = wpt.WeeklyPaperTrader(pt_cfg)
-    init_trader.positions = {
-        "000001": wpt.PaperPosition("000001", "섹션1분할", "KOSPI", STRATEGY_SECTION1, "2026-11-20", "2026-11-20", 10000.0, 100, 100, 1.0, 500, 500, 9500.0, False, 11500.0, None, 11500.0, 11500.0, 10, 2.0, 12, 3.0, "S1"),
-        "000002": wpt.PaperPosition("000002", "섹션2익절", "KOSPI", STRATEGY_SECTION2, "2026-11-20", "2026-11-20", 10000.0, 50, 50, 1.0, 250, 250, 9500.0, False, None, 14000.0, 14000.0, 14000.0, 10, 2.0, 8, 0.0, "S2"),
-        "000003": wpt.PaperPosition("000003", "섹션3익절", "KOSDAQ", STRATEGY_SECTION3, "2026-11-20", "2026-11-20", 10000.0, 40, 40, 1.0, 200, 200, 9500.0, False, None, 13000.0, 13000.0, 13000.0, 10, 2.0, None, None, "S3"),
-        "000004": wpt.PaperPosition("000004", "수요일UP이탈대기", "KOSPI", STRATEGY_SECTION1, "2026-11-20", "2026-11-20", 10000.0, 60, 60, 1.0, 300, 300, 9500.0, False, 11500.0, None, 10200.0, 9000.0, 10, 2.0, 12, 3.0, "S1"),
-    }
-    init_trader.save_state(positions_path=pos_path, ledger_path=led_path)
+    broker_wed = _make_mock_adapter(wed_dir, session_wed, execution_mode="mock-live", now_dt=wed_now)
+    # 주봉 마스터 전용 장부(weekly_master_positions.json)에는 주봉 마스터 4종목만 등록 (999999 미등록)
+    broker_wed.position_ledger.record_buy(ticker="000001", name="섹션1분할", qty=100, price=10000.0, fee_krw=500, section=STRATEGY_SECTION1, entry_date="2026-11-20", market="KOSPI", box_top_stop=9500.0, partial_tp_price=11500.0, time_stop_weeks=12, time_stop_min_ret_pct=3.0, rule_id="S1")
+    broker_wed.position_ledger.record_buy(ticker="000002", name="섹션2익절", qty=50, price=10000.0, fee_krw=250, section=STRATEGY_SECTION2, entry_date="2026-11-20", market="KOSPI", box_top_stop=9500.0, target_tp_price=14000.0, time_stop_weeks=8, time_stop_min_ret_pct=0.0, rule_id="S2")
+    broker_wed.position_ledger.record_buy(ticker="000003", name="섹션3익절", qty=40, price=10000.0, fee_krw=200, section=STRATEGY_SECTION3, entry_date="2026-11-20", market="KOSDAQ", box_top_stop=9500.0, target_tp_price=13000.0, rule_id="S3")
+    broker_wed.position_ledger.record_buy(ticker="000004", name="수요일UP이탈대기", qty=60, price=10000.0, fee_krw=300, section=STRATEGY_SECTION1, entry_date="2026-11-20", market="KOSPI", box_top_stop=9500.0, partial_tp_price=11500.0, time_stop_weeks=12, time_stop_min_ret_pct=3.0, rule_id="S1")
 
-    broker_wed = _make_mock_adapter(tmp_path, session_wed, execution_mode="mock-live", now_dt=wed_now)
     res_wed = wpt.run_plan_b_mock_session(
         execution_mode="mock-live",
         now_kst=wed_now,
@@ -596,30 +942,32 @@ def test_partial_tp50_weekly_up_stop_time_stop_and_slot_sizing(tmp_path: Path):
         broker_override=broker_wed,
     )
     assert res_wed["friday_flow_executed"] is False
+    assert res_wed["foreign_tickers"] == ["999999"]
     orders_wed = {o["ticker"]: o for o in res_wed["kiwoom_orders"]}
     assert set(orders_wed.keys()) == {"000001", "000002", "000003"}
     assert orders_wed["000001"]["requested_qty"] == 50 and orders_wed["000001"]["action_type"] == "PARTIAL_TP"
     assert orders_wed["000002"]["requested_qty"] == 50 and orders_wed["000002"]["action_type"] == "FULL_EXIT"
     assert orders_wed["000003"]["requested_qty"] == 40 and orders_wed["000003"]["action_type"] == "FULL_EXIT"
     assert "000004" not in orders_wed  # 수요일엔 UP 손절 안 나감
+    assert "999999" not in orders_wed  # 타 전략 단타 종목은 절대 매도 안 됨!
 
-    # --- B. 금요일 15:15 주봉 UP 손절 + 시간손절(12주<+3%, 8주<0%) + 5슬롯 20% 신규매수 검증 ---
+    # --- B. 금요일 15:15 주봉 UP 손절 + 시간손절(12주<+3%, 8주<0%) + 750만 원/최대 2종목 신규매수 검증 ---
     fri_now = datetime(2026, 12, 11, 15, 16, 0, tzinfo=KST)
-    session_fri = _FakeKiwoomSession(deposit_krw=25_000_000, total_equity_krw=50_000_000)
-    broker_fri = _make_mock_adapter(tmp_path, session_fri, execution_mode="mock-live", now_dt=fri_now)
+    fri_dir = tmp_path / "fri"
+    session_fri = _FakeKiwoomSession(deposit_krw=40_000_000, total_equity_krw=50_000_000)
+    broker_fri = _make_mock_adapter(fri_dir, session_fri, execution_mode="mock-live", now_dt=fri_now)
     trader_fri = wpt.WeeklyPaperTrader(pt_cfg, broker=broker_fri)
-    trader_fri.cash_krw = 25_000_000
+    trader_fri.cash_krw = 15_000_000
+    # 손절 대상 3종목 + 유지 1종목(200001, 투자금 7,000,000원)을 전용 장부에 등록
+    broker_fri.position_ledger.record_buy(ticker="100001", name="UP이탈", qty=70, price=10000.0, fee_krw=350, section=STRATEGY_SECTION1, entry_date="2026-11-27", box_top_stop=9500.0)
+    broker_fri.position_ledger.record_buy(ticker="100002", name="S1시간손절", qty=80, price=10000.0, fee_krw=400, section=STRATEGY_SECTION1, entry_date="2026-09-18", box_top_stop=9200.0)
+    broker_fri.position_ledger.record_buy(ticker="100003", name="S2시간손절", qty=90, price=10000.0, fee_krw=450, section=STRATEGY_SECTION2, entry_date="2026-10-16", box_top_stop=9200.0)
+    broker_fri.position_ledger.record_buy(ticker="200001", name="유지1", qty=700, price=10000.0, fee_krw=3500, section=STRATEGY_SECTION1, entry_date="2026-12-04", box_top_stop=9500.0)
     trader_fri.positions = {
-        # UP(9500) 이탈 -> 전량 70주 손절
         "100001": wpt.PaperPosition("100001", "UP이탈", "KOSPI", STRATEGY_SECTION1, "2026-11-27", "2026-11-27", 10000.0, 70, 70, 1.0, 350, 350, 9500.0, False, 11500.0, None, 10300.0, 9400.0, 10, 2.0, 12, 3.0, "S1"),
-        # 섹션1 12주 경과(2026-09-18 -> 2026-12-11 = 12주) & +2% (< +3%) -> 시간손절 전량 80주
         "100002": wpt.PaperPosition("100002", "S1시간손절", "KOSPI", STRATEGY_SECTION1, "2026-09-18", "2026-09-18", 10000.0, 80, 80, 1.0, 400, 400, 9200.0, False, 11500.0, None, 10500.0, 10200.0, 60, 12.0, 12, 3.0, "S1"),
-        # 섹션2 8주 경과(2026-10-16 -> 2026-12-11 = 8주) & -1% (< 0%) -> 시간손절 전량 90주
         "100003": wpt.PaperPosition("100003", "S2시간손절", "KOSDAQ", STRATEGY_SECTION2, "2026-10-16", "2026-10-16", 10000.0, 90, 90, 1.0, 450, 450, 9200.0, False, None, 14000.0, 10200.0, 9900.0, 40, 8.0, 8, 0.0, "S2"),
-        # 정상 보유 유지 (3슬롯 점유용 유지 종목 3개 추가)
-        "200001": wpt.PaperPosition("200001", "유지1", "KOSPI", STRATEGY_SECTION1, "2026-12-04", "2026-12-04", 10000.0, 100, 100, 1.0, 500, 500, 9500.0, False, 11500.0, None, 10800.0, 10800.0, 5, 1.0, 12, 3.0, "S1"),
-        "200002": wpt.PaperPosition("200002", "유지2", "KOSPI", STRATEGY_SECTION3, "2026-12-04", "2026-12-04", 10000.0, 100, 100, 1.0, 500, 500, 9500.0, False, None, 13000.0, 10500.0, 10500.0, 5, 1.0, None, None, "S3"),
-        "200003": wpt.PaperPosition("200003", "유지3", "KOSDAQ", STRATEGY_SECTION2, "2026-12-04", "2026-12-04", 10000.0, 100, 100, 1.0, 500, 500, 9500.0, False, None, 14000.0, 10400.0, 10400.0, 5, 1.0, 8, 0.0, "S2"),
+        "200001": wpt.PaperPosition("200001", "유지1", "KOSPI", STRATEGY_SECTION1, "2026-12-04", "2026-12-04", 10000.0, 700, 700, 1.0, 3500, 3500, 9500.0, False, 11500.0, None, 10800.0, 10800.0, 5, 1.0, 12, 3.0, "S1"),
     }
 
     fri_quotes = {
@@ -627,8 +975,6 @@ def test_partial_tp50_weekly_up_stop_time_stop_and_slot_sizing(tmp_path: Path):
         "100002": {"close": 10200.0, "is_halted": False},
         "100003": {"close": 9900.0, "is_halted": False},
         "200001": {"close": 10800.0, "is_halted": False},
-        "200002": {"close": 10500.0, "is_halted": False},
-        "200003": {"close": 10400.0, "is_halted": False},
     }
     stop_res = wpt.evaluate_friday_stop_orders(
         trader_fri, broker_fri, fri_quotes, trade_date="2026-12-11"
@@ -638,14 +984,13 @@ def test_partial_tp50_weekly_up_stop_time_stop_and_slot_sizing(tmp_path: Path):
     assert stop_map["100001"]["requested_qty"] == 70 and "주봉UP이탈손절" in stop_map["100001"]["reason"]
     assert stop_map["100002"]["requested_qty"] == 80 and "시간손절(12주<3%)" in stop_map["100002"]["reason"]
     assert stop_map["100003"]["requested_qty"] == 90 and "시간손절(8주<0%)" in stop_map["100003"]["reason"]
-    assert len(trader_fri.positions) == 3  # 3슬롯 잔여 -> 최대 2종목 신규 매수 가능
+    assert len(trader_fri.positions) == 1  # 유지 1종목(200001) 잔여 -> 최대 1종목 신규 매수 가능 (2종목 한도)
 
-    # 신규 매수: 총자산 50,000,000원의 20% = 10,000,000원/종목, 중복(200001) 제외, 3개 후보 중 상위 2개만 매수!
+    # 신규 매수: 계좌 전체 자산이 5,000만 원이더라도 종목당 750만 원, 최대 2종목(잔여 1슬롯)만 매수!
     new_sigs = [
         {"section": STRATEGY_SECTION1, "ticker": "200001", "name": "유지1중복", "market": "KOSPI", "signal_close": 10800.0, "box_top": 9500.0, "score": 99},
         {"section": STRATEGY_SECTION1, "ticker": "300001", "name": "신규매수1", "market": "KOSPI", "signal_close": 20000.0, "box_top": 18500.0, "score": 90},
-        {"section": STRATEGY_SECTION3, "ticker": "300002", "name": "신규매수2", "market": "KOSDAQ", "signal_close": 50000.0, "box_top": 46000.0, "score": 85},
-        {"section": STRATEGY_SECTION2, "ticker": "300003", "name": "슬롯초과미매수", "market": "KOSPI", "signal_close": 10000.0, "box_top": 9200.0, "score": 80},
+        {"section": STRATEGY_SECTION3, "ticker": "300002", "name": "2종목한도초과미매수", "market": "KOSDAQ", "signal_close": 50000.0, "box_top": 46000.0, "score": 85},
     ]
     buy_res = wpt.execute_friday_new_buys(
         trader_fri,
@@ -653,21 +998,103 @@ def test_partial_tp50_weekly_up_stop_time_stop_and_slot_sizing(tmp_path: Path):
         new_sigs,
         trade_date="2026-12-11",
         total_equity_krw=50_000_000,
-        available_cash_krw=25_000_000,
+        available_cash_krw=40_000_000,
     )
-    assert len(buy_res["new_entries"]) == 2
+    assert len(buy_res["new_entries"]) == 1
     bought = {e["ticker"]: e for e in buy_res["new_entries"]}
-    assert set(bought.keys()) == {"300001", "300002"}
-    # 목표예산 10,000,000원 / (20,000 * 1.0005) = 499주
-    assert bought["300001"]["qty"] == int(10_000_000 // (20000.0 * 1.0005))
-    # 목표예산 10,000,000원 / (50,000 * 1.0005) = 199주
-    assert bought["300002"]["qty"] == int(10_000_000 // (50000.0 * 1.0005))
-    assert len(trader_fri.positions) == 5  # 최대 5슬롯 정확 준수
+    assert set(bought.keys()) == {"300001"}
+    # 종목당 목표예산 7,500,000원 / (20,000 * 1.0005) = 374주
+    assert bought["300001"]["qty"] == int(7_500_000 // (20000.0 * 1.0005))
+    assert bought["300001"]["invested_krw"] <= 7_500_000
+    assert len(trader_fri.positions) == 2  # 최대 2종목 한도 정확 준수
+    assert broker_fri.position_ledger.count() == 2
+    assert broker_fri.position_ledger.total_invested_krw() <= 15_000_000
 
-    # 리포트 순백색(#FFFFFF) + 키움 주문 로그 렌더링 확인
+    # 리포트 순백색(#FFFFFF) + 키움 주문 로그 + 격리 장부 안내 렌더링 확인
     html_out = rep_path.read_text(encoding="utf-8")
     assert "background: #FFFFFF" in html_out
     assert ALLOWED_MOCK_BASE_URL in html_out
+    assert "weekly_master_positions.json" in html_out
+
+
+def test_shared_account_isolation_daily_rebound_protection_and_self_test(tmp_path: Path):
+    """
+    같은 모의계좌를 daily_rebound_3m_scanner(단타)와 공유할 때:
+      1) 단타 전용 종목은 sync에서 절대 편입되지 않으며, 청산/손절/직접매도 모두 원천 차단
+      2) 동일 종목을 양쪽이 함께 보유(주봉마스터 30주 + 단타 20주 = 계좌 50주) 시
+         주봉마스터 손절은 정확히 30주만 매도하고 50주 매도 시도는 FOREIGN_POSITION_BLOCKED 차단
+      3) 750만 원/종목 · 1,500만 원 총액 · 2종목 한도 초과 차단
+      4) run_mock_self_test(live_balance_check=False) 전체 통과
+    """
+    pt_cfg = wpt.load_paper_trading_config()
+    fri_now = datetime(2026, 12, 11, 15, 16, 0, tzinfo=KST)
+    session = _FakeKiwoomSession(
+        deposit_krw=30_000_000,
+        total_equity_krw=50_000_000,
+        holdings=[
+            # 주봉마스터(30주) + 단타(20주) 동시 보유 종목 (계좌 총 50주)
+            {"stk_cd": "005930", "stk_nm": "삼성전자", "rmnd_qty": "50", "trde_able_qty": "50", "pur_pric": "70000", "cur_prc": "-65000", "evlt_amt": "3250000"},
+            # 단타(daily_rebound_3m_scanner) 전용 종목 (주봉마스터 장부 미등록)
+            {"stk_cd": "035720", "stk_nm": "카카오단타", "rmnd_qty": "200", "trde_able_qty": "200", "pur_pric": "50000", "cur_prc": "-40000", "evlt_amt": "8000000"},
+        ],
+        quotes={
+            "005930": {"stk_nm": "삼성전자", "open_pric": "66000", "high_pric": "66500", "low_pric": "64800", "cur_prc": "-65000", "trde_qty": "1000000"},
+            "035720": {"stk_nm": "카카오단타", "open_pric": "41000", "high_pric": "41500", "low_pric": "39800", "cur_prc": "-40000", "trde_qty": "500000"},
+        },
+    )
+    broker = _make_mock_adapter(tmp_path, session, execution_mode="mock-live", now_dt=fri_now)
+    # 주봉마스터 장부에 삼성전자 30주만 등록 (박스상단 68,000원 -> 현재가 65,000원 이탈!)
+    broker.position_ledger.record_buy(
+        ticker="005930",
+        name="삼성전자",
+        qty=30,
+        price=70_000.0,
+        fee_krw=1050,
+        section=STRATEGY_SECTION1,
+        entry_date="2026-11-27",
+        box_top_stop=68_000.0,
+    )
+
+    trader = wpt.WeeklyPaperTrader(pt_cfg, broker=broker)
+    bal = wpt.sync_trader_with_mock_account(trader, broker, trade_date="2026-12-11")
+    # 단타 종목(035720)은 격리되어 trader.positions에 절대 편입되지 않음
+    assert set(trader.positions.keys()) == {"005930"}
+    assert trader.positions["005930"].qty == 30  # 계좌 50주 중 주봉마스터 보유분 30주만 유지!
+    assert bal["foreign_tickers"] == ["035720"]
+    assert bal["shared_tickers"]["005930"]["foreign_qty"] == 20
+    # 전략 가용 현금은 1,500만 원 - 기투자액 한도로 캡핑
+    assert trader.cash_krw == 15_000_000 - broker.position_ledger.total_invested_krw()
+
+    # 단타 종목 직접 매도 시도 -> FOREIGN_POSITION_BLOCKED (API 호출 0건)
+    foreign_res = broker.place_order(
+        OrderRequest("035720", "카카오단타", "SELL", 200, 40000.0, "MARKET", "단타오매도방지", STRATEGY_SECTION1, "2026-12-11", "FULL_EXIT")
+    )
+    assert foreign_res.status == "FOREIGN_POSITION_BLOCKED"
+
+    # 공유 종목 초과 수량(50주) 매도 시도 -> FOREIGN_POSITION_BLOCKED (단타 20주 보호)
+    oversell_res = broker.place_order(
+        OrderRequest("005930", "삼성전자", "SELL", 50, 65000.0, "MARKET", "초과매도방지", STRATEGY_SECTION1, "2026-12-11", "FULL_EXIT")
+    )
+    assert oversell_res.status == "FOREIGN_POSITION_BLOCKED"
+    assert len([c for c in session.calls if c["api_id"] == "kt10001"]) == 0
+
+    # 금요일 주봉 UP 이탈 손절 실행 -> 삼성전자 30주만 정확히 매도, 카카오단타(035720) 무접촉!
+    stop_res = wpt.evaluate_friday_stop_orders(
+        trader,
+        broker,
+        {"005930": {"close": 65000.0, "is_halted": False}, "035720": {"close": 40000.0, "is_halted": False}},
+        trade_date="2026-12-11",
+    )
+    assert len(stop_res["kiwoom_orders"]) == 1
+    assert stop_res["kiwoom_orders"][0]["ticker"] == "005930"
+    assert stop_res["kiwoom_orders"][0]["requested_qty"] == 30
+    assert stop_res["kiwoom_orders"][0]["status"] == "FILLED"
+    assert broker.position_ledger.count() == 0
+
+    # 오프라인 셀프테스트 전 항목 PASS 검증
+    st_res = run_mock_self_test(live_balance_check=False)
+    assert st_res["all_passed"] is True
+    assert all(st_res["checks"].values())
 
 
 # =============================================================================
@@ -738,12 +1165,20 @@ def test_wait_until_1515_and_github_actions_workflow_security():
     assert wf_path.exists()
     wf_text = wf_path.read_text(encoding="utf-8")
 
-    # 수동 실행 옵션 및 cron 주석 상태 검증
+    # 수동 실행 옵션 및 평일 KST 15:05 cron 활성화 검증
     assert "workflow_dispatch:" in wf_text
     assert "dry-run" in wf_text and "mock-live" in wf_text
     assert "skip_wait:" in wf_text
-    assert '#   - cron: "05 06 * * 1-5"' in wf_text
-    assert "\n  schedule:" not in wf_text  # 테스트 전 cron 비활성(주석) 상태 유지 확인
+    assert "\n  schedule:\n" in wf_text
+    assert "    - cron: '5 6 * * 1-5'" in wf_text
+    assert "#   - cron:" not in wf_text
+
+    # 스케줄(github.event_name == 'schedule') 실행 시 --mode mock-live 및 --wait-until-1515 강제 검증
+    assert "EVENT_NAME: ${{ github.event_name }}" in wf_text
+    assert 'if [ "${EVENT_NAME}" = "schedule" ]; then' in wf_text
+    assert 'RUN_MODE="mock-live"' in wf_text
+    assert 'if [ "${EVENT_NAME}" = "schedule" ] || [ "${INPUT_SKIP_WAIT}" != "true" ]; then' in wf_text
+    assert "ARGS+=(--wait-until-1515)" in wf_text
 
     # 환경변수·Secrets·실전 차단·출력 커밋 검증
     assert 'MODE: "MOCK"' in wf_text
@@ -752,6 +1187,7 @@ def test_wait_until_1515_and_github_actions_workflow_security():
     assert "secrets.KIWOOM_SECRET_KEY" in wf_text
     assert "secrets.KIWOOM_ACCOUNT_NO" in wf_text
     assert "--wait-until-1515" in wf_text
+    assert "logs/weekly_master_positions.json" in wf_text
     assert "data/paper_positions.json" in wf_text
     assert "logs/paper_ledger_weekly.csv" in wf_text
     assert "reports/latest_weekly_paper_report.html" in wf_text

@@ -29,7 +29,18 @@ from urllib.parse import urlparse
 
 import requests
 
-from config import ENV_FILE_PATH, KST, LOGS_DIR, PROJECT_ROOT
+from config import (
+    ENV_FILE_PATH,
+    KST,
+    LOGS_DIR,
+    MOCK_ALLOWED_BASE_URL,
+    MOCK_MAX_CONCURRENT_POSITIONS,
+    MOCK_PER_STOCK_BUDGET_KRW,
+    MOCK_STRATEGY_BUDGET_KRW,
+    PROJECT_ROOT,
+    STRATEGY_ID_WEEKLY_MASTER,
+    WEEKLY_MASTER_POSITIONS_PATH,
+)
 
 
 # 실계좌(api.kiwoom.com) 주문 전송 영구 차단 플래그 (절대 True로 변경 금지)
@@ -37,13 +48,14 @@ LIVE_TRADING_ENABLED: bool = False
 # 모의투자 서버(mockapi.kiwoom.com) 전용 주문 허용 플래그
 MOCK_TRADING_ENABLED: bool = True
 
-ALLOWED_MOCK_BASE_URL: str = "https://mockapi.kiwoom.com"
+ALLOWED_MOCK_BASE_URL: str = MOCK_ALLOWED_BASE_URL
 ALLOWED_MOCK_HOST: str = "mockapi.kiwoom.com"
 FORBIDDEN_LIVE_HOSTS: tuple[str, ...] = ("api.kiwoom.com",)
 
 DEFAULT_TOKEN_CACHE_PATH: Path = PROJECT_ROOT / "data" / "kiwoom_mock_token_cache.json"
 DEFAULT_IDEMPOTENCY_DIR: Path = PROJECT_ROOT / "data"
 DEFAULT_API_LOG_PATH: Path = LOGS_DIR / "kiwoom_api.log"
+DEFAULT_POSITION_LEDGER_PATH: Path = WEEKLY_MASTER_POSITIONS_PATH
 
 
 class LiveOrderBlockedError(RuntimeError):
@@ -371,7 +383,7 @@ class OrderFill:
     gross_amount_krw: int
     fee_amount_krw: int
     net_cash_delta_krw: int    # BUY: 음수(현금 유출), SELL: 양수(현금 유입)
-    status: str                # "FILLED" | "REJECTED" | "DRY_RUN" | "DUPLICATE_BLOCKED" | "DUPLICATE_SERVER_ORDER_SKIPPED"
+    status: str                # "FILLED" | "REJECTED" | "DRY_RUN" | "DUPLICATE_BLOCKED" | "DUPLICATE_SERVER_ORDER_SKIPPED" | "FOREIGN_POSITION_BLOCKED" | "POSITION_LIMIT_BLOCKED" | "BUDGET_LIMIT_BLOCKED"
     message: str
     trade_date: str
     timestamp_kst: str
@@ -464,6 +476,415 @@ class OrderIdempotencyGuard:
             return dict(self._load(trade_date).get("orders", {}))
 
 
+class WeeklyMasterPositionLedger:
+    """
+    weekly_box_master 전용 포지션 격리 장부 (logs/weekly_master_positions.json).
+
+    핵심 격리 원칙:
+      1. 같은 키움 모의계좌를 daily_rebound_3m_scanner(단타) 등 타 전략과 공유하더라도
+         오직 weekly_box_master가 매수한 종목·수량만 이 장부에 등록·관리한다.
+      2. 모의계좌 잔고(kt00018) 동기화 시 이 장부에 없는 타 전략 종목은 절대 편입하지 않는다.
+      3. 동일 종목을 타 전략과 함께 보유하더라도 장부에 기록된 weekly_box_master 수량을 초과해
+         매도하거나 수량을 부풀리지 않는다.
+    """
+
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        strategy_id: str = STRATEGY_ID_WEEKLY_MASTER,
+        strategy_budget_krw: int = MOCK_STRATEGY_BUDGET_KRW,
+        per_stock_budget_krw: int = MOCK_PER_STOCK_BUDGET_KRW,
+        max_concurrent_positions: int = MOCK_MAX_CONCURRENT_POSITIONS,
+        now_fn: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.path = Path(path) if path is not None else DEFAULT_POSITION_LEDGER_PATH
+        self.strategy_id = str(strategy_id or STRATEGY_ID_WEEKLY_MASTER).strip()
+        self.strategy_budget_krw = int(strategy_budget_krw)
+        self.per_stock_budget_krw = int(per_stock_budget_krw)
+        self.max_concurrent_positions = int(max_concurrent_positions)
+        self._now_fn = now_fn or (lambda: datetime.now(KST))
+        self._lock = threading.Lock()
+
+    def _empty_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": "1.0",
+            "strategy_id": self.strategy_id,
+            "mode": "MOCK",
+            "base_url": ALLOWED_MOCK_BASE_URL,
+            "live_order_blocked": True,
+            "budget_policy": {
+                "strategy_budget_krw": self.strategy_budget_krw,
+                "per_stock_budget_krw": self.per_stock_budget_krw,
+                "max_concurrent_positions": self.max_concurrent_positions,
+            },
+            "updated_at_kst": self._now_fn().strftime("%Y-%m-%d %H:%M:%S KST"),
+            "positions": {},
+        }
+
+    def _read_unlocked(self) -> dict[str, Any]:
+        if not self.path.exists():
+            return self._empty_payload()
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            return self._empty_payload()
+        if not isinstance(raw, dict):
+            return self._empty_payload()
+
+        raw_pos = raw.get("positions", {})
+        clean_pos: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_pos, dict):
+            iter_items = raw_pos.items()
+        elif isinstance(raw_pos, list):
+            iter_items = [(_normalize_ticker(p.get("ticker")), p) for p in raw_pos if isinstance(p, dict)]
+        else:
+            iter_items = []
+
+        for key, item in iter_items:
+            if not isinstance(item, dict):
+                continue
+            code = _normalize_ticker(item.get("ticker") or key)
+            qty = int(round(_parse_kiwoom_abs_float(item.get("qty")) or 0.0))
+            item_strat = str(item.get("strategy_id") or self.strategy_id).strip()
+            if not code or qty <= 0 or item_strat != self.strategy_id:
+                continue
+            rec = dict(item)
+            rec["ticker"] = code
+            rec["qty"] = qty
+            rec["strategy_id"] = self.strategy_id
+            clean_pos[code] = rec
+
+        payload = self._empty_payload()
+        payload["positions"] = clean_pos
+        if raw.get("updated_at_kst"):
+            payload["updated_at_kst"] = str(raw["updated_at_kst"])
+        return payload
+
+    def _write_unlocked(self, payload: dict[str, Any]) -> Path:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload["strategy_id"] = self.strategy_id
+        payload["mode"] = "MOCK"
+        payload["base_url"] = ALLOWED_MOCK_BASE_URL
+        payload["live_order_blocked"] = True
+        payload["budget_policy"] = {
+            "strategy_budget_krw": self.strategy_budget_krw,
+            "per_stock_budget_krw": self.per_stock_budget_krw,
+            "max_concurrent_positions": self.max_concurrent_positions,
+        }
+        payload["updated_at_kst"] = self._now_fn().strftime("%Y-%m-%d %H:%M:%S KST")
+        tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self.path)
+        return self.path
+
+    def ensure_initialized(self) -> Path:
+        """장부 파일이 없으면 빈 격리 장부(logs/weekly_master_positions.json)를 생성하고, 있으면 정책 메타를 갱신."""
+        with self._lock:
+            payload = self._read_unlocked()
+            return self._write_unlocked(payload)
+
+    def list_positions(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            data = self._read_unlocked()
+            return {k: dict(v) for k, v in data["positions"].items()}
+
+    def get_position(self, ticker: str) -> dict[str, Any] | None:
+        code = _normalize_ticker(ticker)
+        with self._lock:
+            data = self._read_unlocked()
+            pos = data["positions"].get(code)
+            return dict(pos) if pos is not None else None
+
+    def has_position(self, ticker: str) -> bool:
+        return self.get_owned_qty(ticker) > 0
+
+    def get_owned_qty(self, ticker: str) -> int:
+        pos = self.get_position(ticker)
+        return int(pos["qty"]) if pos is not None else 0
+
+    def count(self) -> int:
+        with self._lock:
+            return len(self._read_unlocked()["positions"])
+
+    def total_invested_krw(self) -> int:
+        with self._lock:
+            total = 0
+            for pos in self._read_unlocked()["positions"].values():
+                inv = int(round(_parse_kiwoom_abs_float(pos.get("invested_krw")) or 0.0))
+                if inv <= 0:
+                    qty = int(round(_parse_kiwoom_abs_float(pos.get("qty")) or 0.0))
+                    avg_px = float(_parse_kiwoom_abs_float(pos.get("avg_entry_price")) or 0.0)
+                    inv = int(round(qty * avg_px))
+                total += max(0, inv)
+            return total
+
+    def record_buy(
+        self,
+        *,
+        ticker: str,
+        name: str,
+        qty: int,
+        price: float,
+        fee_krw: int = 0,
+        section: str = "",
+        entry_date: str = "",
+        market: str = "",
+        box_top_stop: float = 0.0,
+        partial_tp_price: float | None = None,
+        target_tp_price: float | None = None,
+        time_stop_weeks: int | None = None,
+        time_stop_min_ret_pct: float | None = None,
+        rule_id: str = "",
+        order_no: str = "",
+    ) -> dict[str, Any]:
+        """weekly_box_master 매수 체결 종목·수량을 전용 장부에 등록(또는 합산)."""
+        code = _normalize_ticker(ticker)
+        add_qty = int(qty)
+        px = float(price)
+        if not code or add_qty <= 0 or px <= 0:
+            raise ValueError(f"유효하지 않은 매수 장부 기록 요청: ticker={ticker}, qty={qty}, price={price}")
+
+        now_str = self._now_fn().strftime("%Y-%m-%d %H:%M:%S KST")
+        eff_date = str(entry_date or self._now_fn().strftime("%Y-%m-%d"))
+        add_gross = int(round(add_qty * px))
+        add_fee = max(0, int(fee_krw))
+        add_invested = add_gross + add_fee
+
+        with self._lock:
+            data = self._read_unlocked()
+            existing = data["positions"].get(code)
+            if existing is not None:
+                prev_qty = int(existing.get("qty", 0))
+                prev_avg = float(existing.get("avg_entry_price", px) or px)
+                prev_inv = int(existing.get("invested_krw", round(prev_qty * prev_avg)) or 0)
+                prev_fee_total = int(existing.get("buy_fee_total_krw", 0) or 0)
+                prev_fee_rem = int(existing.get("buy_fee_remaining_krw", 0) or 0)
+                new_qty = prev_qty + add_qty
+                new_avg = ((prev_qty * prev_avg) + (add_qty * px)) / max(new_qty, 1)
+                rec = dict(existing)
+                rec.update(
+                    {
+                        "strategy_id": self.strategy_id,
+                        "ticker": code,
+                        "name": str(name or existing.get("name") or code),
+                        "market": str(market or existing.get("market") or ""),
+                        "section": str(section or existing.get("section") or ""),
+                        "qty": new_qty,
+                        "initial_qty": max(int(existing.get("initial_qty", prev_qty)), new_qty),
+                        "avg_entry_price": round(new_avg, 4),
+                        "invested_krw": prev_inv + add_invested,
+                        "buy_fee_total_krw": prev_fee_total + add_fee,
+                        "buy_fee_remaining_krw": prev_fee_rem + add_fee,
+                        "current_price": px,
+                        "peak_high": max(float(existing.get("peak_high", px) or px), px),
+                        "last_order_no": str(order_no or existing.get("last_order_no") or ""),
+                        "updated_at_kst": now_str,
+                    }
+                )
+                if box_top_stop > 0:
+                    rec["box_top_stop"] = float(box_top_stop)
+                if partial_tp_price is not None:
+                    rec["partial_tp_price"] = float(partial_tp_price)
+                if target_tp_price is not None:
+                    rec["target_tp_price"] = float(target_tp_price)
+                if time_stop_weeks is not None:
+                    rec["time_stop_weeks"] = int(time_stop_weeks)
+                if time_stop_min_ret_pct is not None:
+                    rec["time_stop_min_ret_pct"] = float(time_stop_min_ret_pct)
+                if rule_id:
+                    rec["rule_id"] = str(rule_id)
+            else:
+                rec = {
+                    "strategy_id": self.strategy_id,
+                    "ticker": code,
+                    "name": str(name or code),
+                    "market": str(market or ""),
+                    "section": str(section or ""),
+                    "signal_date": eff_date,
+                    "entry_date": eff_date,
+                    "qty": add_qty,
+                    "initial_qty": add_qty,
+                    "avg_entry_price": round(px, 4),
+                    "invested_krw": add_invested,
+                    "buy_fee_total_krw": add_fee,
+                    "buy_fee_remaining_krw": add_fee,
+                    "box_top_stop": float(box_top_stop) if box_top_stop > 0 else round(px * 0.85, 2),
+                    "partial_tp_done": False,
+                    "partial_tp_price": float(partial_tp_price) if partial_tp_price is not None else None,
+                    "target_tp_price": float(target_tp_price) if target_tp_price is not None else None,
+                    "peak_high": px,
+                    "current_price": px,
+                    "hold_days": 1,
+                    "hold_weeks": 0.0,
+                    "time_stop_weeks": int(time_stop_weeks) if time_stop_weeks is not None else None,
+                    "time_stop_min_ret_pct": (
+                        float(time_stop_min_ret_pct) if time_stop_min_ret_pct is not None else None
+                    ),
+                    "rule_id": str(rule_id or ""),
+                    "last_order_no": str(order_no or ""),
+                    "updated_at_kst": now_str,
+                }
+            data["positions"][code] = rec
+            self._write_unlocked(data)
+            return dict(rec)
+
+    def record_sell(
+        self,
+        *,
+        ticker: str,
+        qty: int,
+        price: float = 0.0,
+        order_no: str = "",
+        partial_tp_done: bool | None = None,
+    ) -> dict[str, Any] | None:
+        """weekly_box_master 매도 체결 수량을 전용 장부에서 차감 (0주 도달 시 제거)."""
+        code = _normalize_ticker(ticker)
+        sell_qty = int(qty)
+        if not code or sell_qty <= 0:
+            return None
+
+        now_str = self._now_fn().strftime("%Y-%m-%d %H:%M:%S KST")
+        with self._lock:
+            data = self._read_unlocked()
+            existing = data["positions"].get(code)
+            if existing is None:
+                return None
+
+            prev_qty = int(existing.get("qty", 0))
+            actual_deduct = min(prev_qty, sell_qty)
+            rem_qty = prev_qty - actual_deduct
+            if rem_qty <= 0:
+                data["positions"].pop(code, None)
+                self._write_unlocked(data)
+                return None
+
+            ratio = rem_qty / max(prev_qty, 1)
+            prev_inv = int(existing.get("invested_krw", 0) or 0)
+            prev_fee_rem = int(existing.get("buy_fee_remaining_krw", 0) or 0)
+            rec = dict(existing)
+            rec["qty"] = rem_qty
+            rec["invested_krw"] = max(0, int(round(prev_inv * ratio)))
+            rec["buy_fee_remaining_krw"] = max(0, int(round(prev_fee_rem * ratio)))
+            if price > 0:
+                rec["current_price"] = float(price)
+            if order_no:
+                rec["last_order_no"] = str(order_no)
+            if partial_tp_done is not None:
+                rec["partial_tp_done"] = bool(partial_tp_done)
+            rec["updated_at_kst"] = now_str
+            data["positions"][code] = rec
+            self._write_unlocked(data)
+            return dict(rec)
+
+    def update_position_meta(self, ticker: str, **fields: Any) -> dict[str, Any] | None:
+        """이미 장부에 등록된 주봉 마스터 종목의 메타데이터만 안전 갱신 (미등록 종목은 절대 추가 안 함)."""
+        code = _normalize_ticker(ticker)
+        with self._lock:
+            data = self._read_unlocked()
+            existing = data["positions"].get(code)
+            if existing is None:
+                return None
+            rec = dict(existing)
+            for k, v in fields.items():
+                if k in ("ticker", "strategy_id", "qty"):
+                    continue
+                rec[k] = v
+            rec["updated_at_kst"] = self._now_fn().strftime("%Y-%m-%d %H:%M:%S KST")
+            data["positions"][code] = rec
+            self._write_unlocked(data)
+            return dict(rec)
+
+    def reconcile_with_account_holdings(
+        self,
+        live_holdings: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """
+        모의계좌 실잔고(kt00018)와 weekly_master_positions.json을 대조·동기화한다.
+          - 장부에 없는 타 전략(단타 등) 종목은 절대 장부에 편입하지 않고 foreign_holdings로 분리 반환.
+          - 장부에 있는 종목이 계좌에서 이미 전량 매도되었으면 장부에서 정리.
+          - 동일 종목을 타 전략과 함께 보유(live_qty > ledger_qty)해도 장부 수량을 절대 늘리지 않는다.
+          - 계좌 잔고가 장부 수량보다 줄어든 경우에만(수동 일부 매도 등) 장부 수량을 live_qty로 보수 축소.
+        """
+        norm_live: dict[str, dict[str, Any]] = {}
+        for k, h in (live_holdings or {}).items():
+            if not isinstance(h, dict):
+                continue
+            code = _normalize_ticker(h.get("ticker") or k)
+            qty = int(round(_parse_kiwoom_abs_float(h.get("qty")) or 0.0))
+            if code and qty > 0:
+                norm_live[code] = dict(h)
+
+        removed_tickers: list[str] = []
+        shrunk_tickers: dict[str, dict[str, int]] = {}
+        shared_tickers: dict[str, dict[str, int]] = {}
+        foreign_holdings: list[dict[str, Any]] = []
+        changed = False
+
+        with self._lock:
+            data = self._read_unlocked()
+            ledger_pos = data["positions"]
+
+            for code in list(ledger_pos.keys()):
+                rec = ledger_pos[code]
+                ledger_qty = int(rec.get("qty", 0))
+                h = norm_live.get(code)
+                if h is None:
+                    ledger_pos.pop(code, None)
+                    removed_tickers.append(code)
+                    changed = True
+                    continue
+
+                live_qty = int(round(_parse_kiwoom_abs_float(h.get("qty")) or 0.0))
+                cur_px = float(_parse_kiwoom_abs_float(h.get("current_price")) or rec.get("current_price") or 0.0)
+                if cur_px > 0:
+                    rec["current_price"] = cur_px
+                    rec["peak_high"] = max(float(rec.get("peak_high", cur_px) or cur_px), cur_px)
+                    changed = True
+
+                if live_qty < ledger_qty:
+                    ratio = live_qty / max(ledger_qty, 1)
+                    prev_inv = int(rec.get("invested_krw", 0) or 0)
+                    prev_fee_rem = int(rec.get("buy_fee_remaining_krw", 0) or 0)
+                    rec["qty"] = live_qty
+                    rec["invested_krw"] = max(0, int(round(prev_inv * ratio)))
+                    rec["buy_fee_remaining_krw"] = max(0, int(round(prev_fee_rem * ratio)))
+                    shrunk_tickers[code] = {"before_qty": ledger_qty, "after_qty": live_qty}
+                    changed = True
+                elif live_qty > ledger_qty:
+                    shared_tickers[code] = {
+                        "weekly_master_qty": ledger_qty,
+                        "account_total_qty": live_qty,
+                        "foreign_qty": live_qty - ledger_qty,
+                    }
+
+            for code, h in norm_live.items():
+                if code not in ledger_pos:
+                    foreign_holdings.append(
+                        {
+                            "ticker": code,
+                            "name": str(h.get("name") or code),
+                            "qty": int(round(_parse_kiwoom_abs_float(h.get("qty")) or 0.0)),
+                            "current_price": float(_parse_kiwoom_abs_float(h.get("current_price")) or 0.0),
+                            "eval_amount_krw": int(round(_parse_kiwoom_abs_float(h.get("eval_amount_krw")) or 0.0)),
+                        }
+                    )
+
+            if changed or not self.path.exists():
+                self._write_unlocked(data)
+
+            active_copy = {k: dict(v) for k, v in ledger_pos.items()}
+
+        return {
+            "active_positions": active_copy,
+            "removed_tickers": removed_tickers,
+            "shrunk_tickers": shrunk_tickers,
+            "shared_tickers": shared_tickers,
+            "foreign_holdings": foreign_holdings,
+            "foreign_tickers": [f["ticker"] for f in foreign_holdings],
+        }
+
+
 class BaseBrokerAdapter(ABC):
     """가상매매·키움 모의투자 API 공용 브로커 인터페이스."""
 
@@ -493,7 +914,7 @@ class PaperBrokerAdapter(BaseBrokerAdapter):
     def __init__(
         self,
         *,
-        initial_capital_krw: int = 30_000_000,
+        initial_capital_krw: int = MOCK_STRATEGY_BUDGET_KRW,
         buy_cost_pct: float = 0.05,
         sell_cost_pct: float = 0.25,
         quote_provider: Any | None = None,
@@ -643,6 +1064,12 @@ class KiwoomApiAdapter(BaseBrokerAdapter):
         execution_mode: str | None = None,
         buy_cost_pct: float = 0.05,
         sell_cost_pct: float = 0.25,
+        strategy_budget_krw: int = MOCK_STRATEGY_BUDGET_KRW,
+        per_stock_budget_krw: int = MOCK_PER_STOCK_BUDGET_KRW,
+        max_concurrent_positions: int = MOCK_MAX_CONCURRENT_POSITIONS,
+        strategy_id: str = STRATEGY_ID_WEEKLY_MASTER,
+        position_ledger_path: Path | str | None = DEFAULT_POSITION_LEDGER_PATH,
+        enforce_position_isolation: bool = True,
         max_requests_per_sec: float = 4.5,
         request_timeout_sec: float = 10.0,
         retry_max_attempts: int = 3,
@@ -703,6 +1130,11 @@ class KiwoomApiAdapter(BaseBrokerAdapter):
         self.is_mock_server = True
         self.buy_cost_rate = float(buy_cost_pct) / 100.0
         self.sell_cost_rate = float(sell_cost_pct) / 100.0
+        self.strategy_id = str(strategy_id or STRATEGY_ID_WEEKLY_MASTER).strip()
+        self.strategy_budget_krw = max(1, int(strategy_budget_krw))
+        self.per_stock_budget_krw = min(self.strategy_budget_krw, max(1, int(per_stock_budget_krw)))
+        self.max_concurrent_positions = max(1, int(max_concurrent_positions))
+        self.enforce_position_isolation = bool(enforce_position_isolation)
         self.request_timeout_sec = float(request_timeout_sec)
         self.retry_max_attempts = max(1, int(retry_max_attempts))
         self.retry_backoff_sec = float(retry_backoff_sec)
@@ -719,6 +1151,14 @@ class KiwoomApiAdapter(BaseBrokerAdapter):
             sleep_fn=self._sleep,
         )
         self.idempotency_guard = OrderIdempotencyGuard(idempotency_dir)
+        self.position_ledger = WeeklyMasterPositionLedger(
+            position_ledger_path,
+            strategy_id=self.strategy_id,
+            strategy_budget_krw=self.strategy_budget_krw,
+            per_stock_budget_krw=self.per_stock_budget_krw,
+            max_concurrent_positions=self.max_concurrent_positions,
+            now_fn=self._now_fn,
+        )
 
         self._access_token: str = ""
         self._token_type: str = "Bearer"
@@ -1513,7 +1953,139 @@ class KiwoomApiAdapter(BaseBrokerAdapter):
         return None
 
     # -------------------------------------------------------------------------
-    # 4) 주식 매수 / 매도 주문 전송 (kt10000 / kt10001) + 중복 주문 방지 멱등성
+    # 3-C) 전략 배정 자금(1,500만 원) · 종목당 750만 원 · 최대 2종목 수량 계산기
+    # -------------------------------------------------------------------------
+    def calculate_buy_order_plan(
+        self,
+        *,
+        ticker: str,
+        price: float,
+        available_cash_krw: int | None = None,
+        extra_active_tickers: set[str] | None = None,
+        simulated_closed_tickers: set[str] | None = None,
+        extra_invested_krw: int = 0,
+    ) -> dict[str, Any]:
+        """
+        weekly_box_master 자금 규칙(총액 1,500만 원 / 종목당 750만 원 / 최대 2종목)에 따라
+        신규 매수 허용 여부와 주문 수량을 자동 계산한다.
+        """
+        code = _normalize_ticker(ticker)
+        px = float(price)
+        ledger_positions = self.position_ledger.list_positions()
+        closed_set = {_normalize_ticker(t) for t in (simulated_closed_tickers or set())}
+        extra_set = {_normalize_ticker(t) for t in (extra_active_tickers or set())}
+
+        active_tickers = (set(ledger_positions.keys()) - closed_set) | extra_set
+        current_invested_krw = sum(
+            max(
+                0,
+                int(
+                    round(
+                        _parse_kiwoom_abs_float(p.get("invested_krw"))
+                        or (int(p.get("qty", 0)) * float(p.get("avg_entry_price", 0.0) or 0.0))
+                    )
+                ),
+            )
+            for t, p in ledger_positions.items()
+            if t not in closed_set
+        ) + max(0, int(extra_invested_krw))
+
+        remaining_slots = max(0, self.max_concurrent_positions - len(active_tickers))
+        remaining_strategy_budget_krw = max(0, self.strategy_budget_krw - current_invested_krw)
+
+        def _blocked(code_reason: str, message: str) -> dict[str, Any]:
+            return {
+                "allowed": False,
+                "ticker": code,
+                "price": px,
+                "qty": 0,
+                "target_budget_krw": self.per_stock_budget_krw,
+                "effective_budget_krw": 0,
+                "estimated_gross_krw": 0,
+                "estimated_fee_krw": 0,
+                "estimated_total_krw": 0,
+                "active_positions_count": len(active_tickers),
+                "max_concurrent_positions": self.max_concurrent_positions,
+                "remaining_slots": remaining_slots,
+                "current_invested_krw": current_invested_krw,
+                "strategy_budget_krw": self.strategy_budget_krw,
+                "remaining_strategy_budget_krw": remaining_strategy_budget_krw,
+                "reason_code": code_reason,
+                "reason": message,
+            }
+
+        if not code or px <= 0:
+            return _blocked("INVALID_INPUT", "유효하지 않은 종목코드 또는 가격")
+
+        if code in active_tickers:
+            return _blocked(
+                "DUPLICATE_TICKER",
+                f"이미 주봉 마스터 전용 장부에 보유 중인 종목입니다 ({code})",
+            )
+
+        if remaining_slots <= 0:
+            return _blocked(
+                "MAX_POSITIONS_REACHED",
+                f"최대 동시 보유 종목 한도 도달 ({len(active_tickers)}/{self.max_concurrent_positions}종목)",
+            )
+
+        if remaining_strategy_budget_krw <= 0:
+            return _blocked(
+                "STRATEGY_BUDGET_EXCEEDED",
+                f"전략 배정 총액 한도 초과 ({current_invested_krw:,}원 / {self.strategy_budget_krw:,}원)",
+            )
+
+        target_budget = min(self.per_stock_budget_krw, remaining_strategy_budget_krw)
+        if available_cash_krw is not None:
+            effective_budget = min(target_budget, max(0, int(available_cash_krw)))
+        else:
+            effective_budget = target_budget
+
+        unit_cost = px * (1.0 + self.buy_cost_rate)
+        qty = int(effective_budget // unit_cost) if unit_cost > 0 else 0
+        while qty > 0:
+            est_gross = int(round(qty * px))
+            est_fee = int(round(est_gross * self.buy_cost_rate))
+            if (est_gross + est_fee) <= effective_budget and (
+                current_invested_krw + est_gross + est_fee
+            ) <= self.strategy_budget_krw:
+                break
+            qty -= 1
+
+        if qty <= 0:
+            return _blocked(
+                "INSUFFICIENT_BUDGET",
+                f"주문 가능 예산({effective_budget:,}원)으로 1주({px:,.0f}원) 매수 불가",
+            )
+
+        est_gross = int(round(qty * px))
+        est_fee = int(round(est_gross * self.buy_cost_rate))
+        est_total = est_gross + est_fee
+        return {
+            "allowed": True,
+            "ticker": code,
+            "price": px,
+            "qty": qty,
+            "target_budget_krw": self.per_stock_budget_krw,
+            "effective_budget_krw": effective_budget,
+            "estimated_gross_krw": est_gross,
+            "estimated_fee_krw": est_fee,
+            "estimated_total_krw": est_total,
+            "active_positions_count": len(active_tickers),
+            "max_concurrent_positions": self.max_concurrent_positions,
+            "remaining_slots": remaining_slots,
+            "current_invested_krw": current_invested_krw,
+            "strategy_budget_krw": self.strategy_budget_krw,
+            "remaining_strategy_budget_krw": remaining_strategy_budget_krw,
+            "reason_code": "OK",
+            "reason": (
+                f"매수 가능 ({qty:,}주 · 예상 {est_total:,}원 / 종목당 한도 {self.per_stock_budget_krw:,}원 · "
+                f"잔여 슬롯 {remaining_slots}/{self.max_concurrent_positions})"
+            ),
+        }
+
+    # -------------------------------------------------------------------------
+    # 4) 주식 매수 / 매도 주문 전송 (kt10000 / kt10001) + 포지션 격리 + 자금 한도 + 멱등성
     # -------------------------------------------------------------------------
     def place_order(self, req: OrderRequest) -> OrderFill:
         self._assert_mock_url_only()
@@ -1549,7 +2121,70 @@ class KiwoomApiAdapter(BaseBrokerAdapter):
         fee_krw = int(round(gross_krw * rate))
         cash_delta = -(gross_krw + fee_krw) if side == "BUY" else (gross_krw - fee_krw)
 
-        # 중복 주문 방지(멱등성 가드): 같은 날짜·같은 종목·같은 방향 차단
+        # 1차 타 전략 포지션 보호 가드 (SELL: 전용 장부 미등록 종목 또는 보유 수량 초과 매도 원천 차단)
+        if self.enforce_position_isolation and side == "SELL":
+            owned_qty = self.position_ledger.get_owned_qty(ticker)
+            if owned_qty <= 0:
+                oid = f"KIWOOM-ISO-{req.trade_date.replace('-', '')}-{self._seq:04d}"
+                msg = (
+                    f"[타 전략 종목 보호 차단] {ticker}({req.name})는 전용 장부({self.position_ledger.path.name})에 "
+                    "미등록된 종목이므로 매도를 원천 차단합니다."
+                )
+                self._log_api("WARN", msg)
+                fill = OrderFill(
+                    order_id=oid,
+                    ticker=ticker,
+                    name=req.name,
+                    side=side,
+                    requested_qty=int(req.qty),
+                    filled_qty=0,
+                    fill_price=float(req.price),
+                    gross_amount_krw=gross_krw,
+                    fee_amount_krw=0,
+                    net_cash_delta_krw=0,
+                    status="FOREIGN_POSITION_BLOCKED",
+                    message=msg,
+                    trade_date=req.trade_date,
+                    timestamp_kst=ts_now,
+                    action_type=action_type,
+                )
+                if self.dry_run:
+                    self.dry_run_log.append(fill)
+                else:
+                    self.order_history.append(fill)
+                return fill
+
+            if int(req.qty) > owned_qty:
+                oid = f"KIWOOM-ISO-{req.trade_date.replace('-', '')}-{self._seq:04d}"
+                msg = (
+                    f"[타 전략 수량 초과 매도 차단] {ticker}({req.name}) 요청 {req.qty}주 > "
+                    f"주봉 마스터 전용 장부 보유 {owned_qty}주"
+                )
+                self._log_api("WARN", msg)
+                fill = OrderFill(
+                    order_id=oid,
+                    ticker=ticker,
+                    name=req.name,
+                    side=side,
+                    requested_qty=int(req.qty),
+                    filled_qty=0,
+                    fill_price=float(req.price),
+                    gross_amount_krw=gross_krw,
+                    fee_amount_krw=0,
+                    net_cash_delta_krw=0,
+                    status="FOREIGN_POSITION_BLOCKED",
+                    message=msg,
+                    trade_date=req.trade_date,
+                    timestamp_kst=ts_now,
+                    action_type=action_type,
+                )
+                if self.dry_run:
+                    self.dry_run_log.append(fill)
+                else:
+                    self.order_history.append(fill)
+                return fill
+
+        # 2차 중복 주문 방지(멱등성 가드): 같은 날짜·같은 종목·같은 방향 차단
         if self.idempotency_guard.is_duplicate(req.trade_date, ticker, action_type):
             oid = f"KIWOOM-DUP-{req.trade_date.replace('-', '')}-{self._seq:04d}"
             self._log_api(
@@ -1578,6 +2213,128 @@ class KiwoomApiAdapter(BaseBrokerAdapter):
             else:
                 self.order_history.append(fill)
             return fill
+
+        # 3차 BUY 자금·보유종목 한도 안전 가드 (중복 종목 / 최대 2종목 / 종목당 750만 원 / 전략 총액 1,500만 원)
+        if self.enforce_position_isolation and side == "BUY":
+            if self.position_ledger.has_position(ticker):
+                oid = f"KIWOOM-LIM-{req.trade_date.replace('-', '')}-{self._seq:04d}"
+                msg = f"[중복 보유 차단] {ticker}({req.name})는 이미 주봉 마스터 전용 장부에 보유 중입니다."
+                self._log_api("WARN", msg)
+                fill = OrderFill(
+                    order_id=oid,
+                    ticker=ticker,
+                    name=req.name,
+                    side=side,
+                    requested_qty=int(req.qty),
+                    filled_qty=0,
+                    fill_price=float(req.price),
+                    gross_amount_krw=gross_krw,
+                    fee_amount_krw=0,
+                    net_cash_delta_krw=0,
+                    status="POSITION_LIMIT_BLOCKED",
+                    message=msg,
+                    trade_date=req.trade_date,
+                    timestamp_kst=ts_now,
+                    action_type=action_type,
+                )
+                if self.dry_run:
+                    self.dry_run_log.append(fill)
+                else:
+                    self.order_history.append(fill)
+                return fill
+
+            cur_count = self.position_ledger.count()
+            if cur_count >= self.max_concurrent_positions:
+                oid = f"KIWOOM-LIM-{req.trade_date.replace('-', '')}-{self._seq:04d}"
+                msg = (
+                    f"[최대 동시 보유 한도 차단] 현재 주봉 마스터 보유 {cur_count}/{self.max_concurrent_positions}종목 "
+                    f"— 신규 매수({ticker}) 차단"
+                )
+                self._log_api("WARN", msg)
+                fill = OrderFill(
+                    order_id=oid,
+                    ticker=ticker,
+                    name=req.name,
+                    side=side,
+                    requested_qty=int(req.qty),
+                    filled_qty=0,
+                    fill_price=float(req.price),
+                    gross_amount_krw=gross_krw,
+                    fee_amount_krw=0,
+                    net_cash_delta_krw=0,
+                    status="POSITION_LIMIT_BLOCKED",
+                    message=msg,
+                    trade_date=req.trade_date,
+                    timestamp_kst=ts_now,
+                    action_type=action_type,
+                )
+                if self.dry_run:
+                    self.dry_run_log.append(fill)
+                else:
+                    self.order_history.append(fill)
+                return fill
+
+            order_total_krw = gross_krw + fee_krw
+            if order_total_krw > self.per_stock_budget_krw:
+                oid = f"KIWOOM-BUD-{req.trade_date.replace('-', '')}-{self._seq:04d}"
+                msg = (
+                    f"[종목당 투자금 한도 차단] 주문금액 {order_total_krw:,}원 > "
+                    f"종목당 한도 {self.per_stock_budget_krw:,}원 ({ticker})"
+                )
+                self._log_api("WARN", msg)
+                fill = OrderFill(
+                    order_id=oid,
+                    ticker=ticker,
+                    name=req.name,
+                    side=side,
+                    requested_qty=int(req.qty),
+                    filled_qty=0,
+                    fill_price=float(req.price),
+                    gross_amount_krw=gross_krw,
+                    fee_amount_krw=0,
+                    net_cash_delta_krw=0,
+                    status="BUDGET_LIMIT_BLOCKED",
+                    message=msg,
+                    trade_date=req.trade_date,
+                    timestamp_kst=ts_now,
+                    action_type=action_type,
+                )
+                if self.dry_run:
+                    self.dry_run_log.append(fill)
+                else:
+                    self.order_history.append(fill)
+                return fill
+
+            cur_invested = self.position_ledger.total_invested_krw()
+            if cur_invested + order_total_krw > self.strategy_budget_krw:
+                oid = f"KIWOOM-BUD-{req.trade_date.replace('-', '')}-{self._seq:04d}"
+                msg = (
+                    f"[전략 배정 총액 한도 차단] 기투자 {cur_invested:,}원 + 주문 {order_total_krw:,}원 > "
+                    f"전략 배정 한도 {self.strategy_budget_krw:,}원 ({ticker})"
+                )
+                self._log_api("WARN", msg)
+                fill = OrderFill(
+                    order_id=oid,
+                    ticker=ticker,
+                    name=req.name,
+                    side=side,
+                    requested_qty=int(req.qty),
+                    filled_qty=0,
+                    fill_price=float(req.price),
+                    gross_amount_krw=gross_krw,
+                    fee_amount_krw=0,
+                    net_cash_delta_krw=0,
+                    status="BUDGET_LIMIT_BLOCKED",
+                    message=msg,
+                    trade_date=req.trade_date,
+                    timestamp_kst=ts_now,
+                    action_type=action_type,
+                )
+                if self.dry_run:
+                    self.dry_run_log.append(fill)
+                else:
+                    self.order_history.append(fill)
+                return fill
 
         order_params = resolve_kiwoom_order_params(
             side=side,
@@ -1763,6 +2520,28 @@ class KiwoomApiAdapter(BaseBrokerAdapter):
                 "section": req.section,
             },
         )
+        # 주문 성공 시 전용 격리 장부(logs/weekly_master_positions.json) 즉시 반영
+        if self.enforce_position_isolation:
+            if side == "BUY":
+                self.position_ledger.record_buy(
+                    ticker=ticker,
+                    name=req.name,
+                    qty=int(req.qty),
+                    price=float(req.price),
+                    fee_krw=fee_krw,
+                    section=req.section,
+                    entry_date=req.trade_date,
+                    order_no=ord_no,
+                )
+            else:
+                self.position_ledger.record_sell(
+                    ticker=ticker,
+                    qty=int(req.qty),
+                    price=float(req.price),
+                    order_no=ord_no,
+                    partial_tp_done=(True if action_type == "PARTIAL_TP" else None),
+                )
+
         self._log_api(
             "INFO",
             f"MOCK-LIVE ORDER OK: {api_id} {side} {ticker}({req.name}) qty={req.qty} "
@@ -1801,9 +2580,306 @@ class KiwoomApiAdapter(BaseBrokerAdapter):
                 f"{self.account_no[:4]}****" if len(self.account_no) >= 4 else "(미설정)"
             ),
             "live_order_blocked": not LIVE_TRADING_ENABLED,
+            "strategy_id": self.strategy_id,
+            "strategy_budget_krw": self.strategy_budget_krw,
+            "per_stock_budget_krw": self.per_stock_budget_krw,
+            "max_concurrent_positions": self.max_concurrent_positions,
+            "enforce_position_isolation": self.enforce_position_isolation,
+            "position_ledger_path": str(self.position_ledger.path),
+            "weekly_master_positions_count": self.position_ledger.count(),
+            "weekly_master_invested_krw": self.position_ledger.total_invested_krw(),
             "dry_run_orders": len(self.dry_run_log),
             "submitted_mock_orders": len(self.order_history),
         }
+
+
+def run_mock_self_test(
+    *,
+    env_path: Path | str | None = ENV_FILE_PATH,
+    live_balance_check: bool = True,
+) -> dict[str, Any]:
+    """
+    실주문(kt10000/kt10001)을 단 1건도 전송하지 않고 아래 5대 항목을 검증하는 셀프테스트:
+      1) 실계좌(api.kiwoom.com / MODE=LIVE / is_mock_server=False / dry_run=False) 이중 안전잠금
+      2) 키움 모의계좌 실시간 잔고 조회(kt00001 + kt00018, dry-run 전용) 및 전용 장부 상태 확인
+      3) 종목당 750만 원 수량 자동 계산 및 1,500만 원 총액 한도 초과 차단
+      4) 최대 동시 보유 2종목 한도 초과 신규 매수 차단
+      5) 타 전략(daily_rebound_3m_scanner 등) 보유 종목 매도 원천 차단 및 동일 종목 초과 매도 차단
+    """
+    import tempfile
+
+    checks: dict[str, bool] = {}
+    details: dict[str, Any] = {}
+
+    # 1) LIVE / api.kiwoom.com 이중 안전잠금 검증
+    live_blocks_ok = True
+    with tempfile.TemporaryDirectory(prefix="wm_selftest_env_") as tmp_env_dir:
+        tmp_root = Path(tmp_env_dir)
+        bad_live_env = tmp_root / ".env.live"
+        bad_live_env.write_text(
+            "MODE=LIVE\nKIWOOM_BASE_URL=https://mockapi.kiwoom.com\nKIWOOM_APP_KEY=k\nKIWOOM_SECRET_KEY=s\n",
+            encoding="utf-8",
+        )
+        bad_url_env = tmp_root / ".env.url"
+        bad_url_env.write_text(
+            "MODE=MOCK\nKIWOOM_BASE_URL=https://api.kiwoom.com\nKIWOOM_APP_KEY=k\nKIWOOM_SECRET_KEY=s\n",
+            encoding="utf-8",
+        )
+
+        for probe in (
+            lambda: validate_mock_only_url("https://api.kiwoom.com"),
+            lambda: KiwoomApiAdapter(base_url="https://api.kiwoom.com", execution_mode="dry-run"),
+            lambda: KiwoomApiAdapter(is_mock_server=False, execution_mode="dry-run"),
+            lambda: KiwoomApiAdapter(execution_mode="live"),
+            lambda: KiwoomApiAdapter(dry_run=False),
+            lambda: KiwoomApiAdapter.from_env(execution_mode="dry-run", env_path=bad_live_env),
+            lambda: KiwoomApiAdapter.from_env(execution_mode="dry-run", env_path=bad_url_env),
+        ):
+            try:
+                probe()
+                live_blocks_ok = False
+            except LiveOrderBlockedError:
+                pass
+    checks["live_blocked"] = live_blocks_ok
+
+    # 2) 실제 모의계좌 잔고 조회 (dry-run 전용 · 주문 전송 0건)
+    balance_info: dict[str, Any] | None = None
+    if live_balance_check:
+        real_adapter = KiwoomApiAdapter.from_env(execution_mode="dry-run", env_path=env_path)
+        real_adapter.position_ledger.ensure_initialized()
+        bal = real_adapter.get_account_balance()
+        ledger_pos = real_adapter.position_ledger.list_positions()
+        foreign_in_account = [
+            h for h in bal.get("holdings", []) if _normalize_ticker(h.get("ticker")) not in ledger_pos
+        ]
+        balance_info = {
+            "base_url": real_adapter.base_url,
+            "execution_mode": real_adapter.execution_mode,
+            "cash_krw": bal["cash_krw"],
+            "deposit_krw": bal["deposit_krw"],
+            "total_eval_krw": bal["total_eval_krw"],
+            "total_equity_krw": bal["total_equity_krw"],
+            "account_holdings_count": bal["holdings_count"],
+            "weekly_master_positions_count": len(ledger_pos),
+            "foreign_holdings_count": len(foreign_in_account),
+            "foreign_tickers": [h["ticker"] for h in foreign_in_account],
+            "ledger_path": str(real_adapter.position_ledger.path),
+        }
+        checks["mock_balance_query"] = (
+            real_adapter.base_url == ALLOWED_MOCK_BASE_URL
+            and bal["cash_krw"] >= 0
+            and bal["total_equity_krw"] >= 0
+        )
+    else:
+        checks["mock_balance_query"] = True
+    details["mock_balance"] = balance_info
+
+    # 3~5) 750만 원 수량 계산 + 2종목 한도 + 1,500만 원 총액 한도 + 타 전략 격리 (임시 장부 사용 · 실주문 0건)
+    with tempfile.TemporaryDirectory(prefix="wm_selftest_iso_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        sim_ledger_path = tmp_root / "weekly_master_positions.json"
+        sim_adapter = KiwoomApiAdapter(
+            app_key="SELFTEST_KEY",
+            app_secret="SELFTEST_SECRET",
+            base_url=ALLOWED_MOCK_BASE_URL,
+            is_mock_server=True,
+            execution_mode="dry-run",
+            strategy_budget_krw=MOCK_STRATEGY_BUDGET_KRW,
+            per_stock_budget_krw=MOCK_PER_STOCK_BUDGET_KRW,
+            max_concurrent_positions=MOCK_MAX_CONCURRENT_POSITIONS,
+            position_ledger_path=sim_ledger_path,
+            idempotency_dir=tmp_root / "idem",
+            error_log_path=tmp_root / "api.log",
+            token_cache_path=tmp_root / "tok.json",
+            enforce_position_isolation=True,
+        )
+
+        # (3) 750만 원 수량 자동 계산 (예: 70,000원 -> 107주, 총 7,493,745원 <= 7,500,000원)
+        plan1 = sim_adapter.calculate_buy_order_plan(
+            ticker="005930",
+            price=70_000.0,
+            available_cash_krw=50_000_000,
+        )
+        expected_qty1 = int(MOCK_PER_STOCK_BUDGET_KRW // (70_000.0 * 1.0005))
+        over_budget_fill = sim_adapter.place_order(
+            OrderRequest(
+                ticker="005930",
+                name="삼성전자",
+                side="BUY",
+                qty=expected_qty1 + 10,
+                price=70_000.0,
+                order_type="MARKET",
+                reason="셀프테스트 750만 초과 차단",
+                section="SECTION1_BREAKOUT",
+                trade_date="2026-12-15",
+                action_type="BUY",
+            )
+        )
+        ok_dry_fill = sim_adapter.place_order(
+            OrderRequest(
+                ticker="005930",
+                name="삼성전자",
+                side="BUY",
+                qty=plan1["qty"],
+                price=70_000.0,
+                order_type="MARKET",
+                reason="셀프테스트 750만 정상 DRY-RUN",
+                section="SECTION1_BREAKOUT",
+                trade_date="2026-12-15",
+                action_type="BUY",
+            )
+        )
+        checks["sizing_7_5m"] = (
+            plan1["allowed"] is True
+            and plan1["qty"] == expected_qty1
+            and plan1["estimated_total_krw"] <= MOCK_PER_STOCK_BUDGET_KRW
+            and over_budget_fill.status == "BUDGET_LIMIT_BLOCKED"
+            and ok_dry_fill.status == "DRY_RUN"
+        )
+        details["sizing_sample"] = {
+            "ticker": "005930",
+            "price": 70_000,
+            "calc_qty": plan1["qty"],
+            "estimated_total_krw": plan1["estimated_total_krw"],
+            "per_stock_limit_krw": MOCK_PER_STOCK_BUDGET_KRW,
+            "over_budget_status": over_budget_fill.status,
+            "normal_dry_run_status": ok_dry_fill.status,
+        }
+
+        # (4) 최대 동시 보유 2종목 한도 + 1,500만 원 총액 한도 검증
+        sim_adapter.position_ledger.record_buy(
+            ticker="005930",
+            name="삼성전자",
+            qty=plan1["qty"],
+            price=70_000.0,
+            fee_krw=plan1["estimated_fee_krw"],
+            section="SECTION1_BREAKOUT",
+            entry_date="2026-12-15",
+        )
+        plan2 = sim_adapter.calculate_buy_order_plan(
+            ticker="000660",
+            price=200_000.0,
+            available_cash_krw=42_000_000,
+        )
+        sim_adapter.position_ledger.record_buy(
+            ticker="000660",
+            name="SK하이닉스",
+            qty=plan2["qty"],
+            price=200_000.0,
+            fee_krw=plan2["estimated_fee_krw"],
+            section="SECTION3_WEEKLY_PULLBACK",
+            entry_date="2026-12-15",
+        )
+        plan3 = sim_adapter.calculate_buy_order_plan(
+            ticker="035420",
+            price=200_000.0,
+            available_cash_krw=35_000_000,
+        )
+        third_buy_fill = sim_adapter.place_order(
+            OrderRequest(
+                ticker="035420",
+                name="NAVER",
+                side="BUY",
+                qty=10,
+                price=200_000.0,
+                order_type="MARKET",
+                reason="셀프테스트 3번째 종목 차단",
+                section="SECTION1_BREAKOUT",
+                trade_date="2026-12-15",
+                action_type="BUY",
+            )
+        )
+        total_inv = sim_adapter.position_ledger.total_invested_krw()
+        checks["max_2_positions_and_15m_cap"] = (
+            plan2["allowed"] is True
+            and total_inv <= MOCK_STRATEGY_BUDGET_KRW
+            and sim_adapter.position_ledger.count() == 2
+            and plan3["allowed"] is False
+            and plan3["reason_code"] == "MAX_POSITIONS_REACHED"
+            and third_buy_fill.status == "POSITION_LIMIT_BLOCKED"
+        )
+        details["slot_limit_sample"] = {
+            "held_count": sim_adapter.position_ledger.count(),
+            "total_invested_krw": total_inv,
+            "strategy_limit_krw": MOCK_STRATEGY_BUDGET_KRW,
+            "third_plan_reason_code": plan3["reason_code"],
+            "third_order_status": third_buy_fill.status,
+        }
+
+        # (5) 타 전략(daily_rebound_3m_scanner) 포지션 격리 검증
+        # 계좌에 단타 종목(035720 카카오 200주) + 공유 종목(005930 주봉마스터 107주 + 단타 50주 = 157주) 공존 가정
+        recon = sim_adapter.position_ledger.reconcile_with_account_holdings(
+            {
+                "005930": {"ticker": "005930", "name": "삼성전자", "qty": plan1["qty"] + 50, "current_price": 71_000.0},
+                "000660": {"ticker": "000660", "name": "SK하이닉스", "qty": plan2["qty"], "current_price": 205_000.0},
+                "035720": {"ticker": "035720", "name": "카카오(단타)", "qty": 200, "current_price": 45_000.0},
+            }
+        )
+        foreign_sell_fill = sim_adapter.place_order(
+            OrderRequest(
+                ticker="035720",
+                name="카카오(단타)",
+                side="SELL",
+                qty=200,
+                price=45_000.0,
+                order_type="MARKET",
+                reason="셀프테스트 타전략 매도 차단",
+                section="SECTION1_BREAKOUT",
+                trade_date="2026-12-15",
+                action_type="FULL_EXIT",
+            )
+        )
+        oversell_shared_fill = sim_adapter.place_order(
+            OrderRequest(
+                ticker="005930",
+                name="삼성전자",
+                side="SELL",
+                qty=plan1["qty"] + 50,  # 단타 50주까지 합쳐서 매도 시도 -> 차단되어야 함!
+                price=71_000.0,
+                order_type="MARKET",
+                reason="셀프테스트 공유종목 초과매도 차단",
+                section="SECTION1_BREAKOUT",
+                trade_date="2026-12-15",
+                action_type="FULL_EXIT",
+            )
+        )
+        own_sell_dry = sim_adapter.place_order(
+            OrderRequest(
+                ticker="005930",
+                name="삼성전자",
+                side="SELL",
+                qty=plan1["qty"],  # 주봉 마스터 보유분(107주)만 매도 -> DRY_RUN 허용!
+                price=71_000.0,
+                order_type="MARKET",
+                reason="셀프테스트 주봉마스터 보유분 정상 매도 DRY-RUN",
+                section="SECTION1_BREAKOUT",
+                trade_date="2026-12-15",
+                action_type="FULL_EXIT",
+            )
+        )
+        checks["foreign_strategy_isolation"] = (
+            "035720" in recon["foreign_tickers"]
+            and not sim_adapter.position_ledger.has_position("035720")
+            and sim_adapter.position_ledger.get_owned_qty("005930") == plan1["qty"]
+            and recon["shared_tickers"]["005930"]["foreign_qty"] == 50
+            and foreign_sell_fill.status == "FOREIGN_POSITION_BLOCKED"
+            and oversell_shared_fill.status == "FOREIGN_POSITION_BLOCKED"
+            and own_sell_dry.status == "DRY_RUN"
+        )
+        details["isolation_sample"] = {
+            "foreign_tickers_detected": recon["foreign_tickers"],
+            "shared_ticker_protection": recon["shared_tickers"],
+            "foreign_sell_status": foreign_sell_fill.status,
+            "shared_oversell_status": oversell_shared_fill.status,
+            "own_qty_sell_status": own_sell_dry.status,
+        }
+
+    all_passed = all(checks.values())
+    return {
+        "all_passed": all_passed,
+        "checks": checks,
+        "details": details,
+    }
 
 
 def create_broker_adapter(
@@ -1825,3 +2901,75 @@ def create_broker_adapter(
         kwargs["execution_mode"] = norm
         return KiwoomApiAdapter(**kwargs)
     raise ValueError(f"지원하지 않는 브로커 모드입니다: {mode}")
+
+
+def _cli_main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="weekly_box_master 키움 모의투자(MODE=MOCK 전용) 브로커 어댑터 셀프테스트"
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="실주문 없이 모의계좌 잔고 조회 + 750만 원 수량 계산 + 2종목 한도 + 타전략 격리 + LIVE 차단 검증",
+    )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="실제 모의계좌 잔고 API 조회를 생략하고 오프라인 규칙만 점검",
+    )
+    args = parser.parse_args()
+
+    if not args.self_test:
+        parser.print_help()
+        return
+
+    res = run_mock_self_test(live_balance_check=not args.offline)
+    checks = res["checks"]
+    details = res["details"]
+    print("=" * 72)
+    print("[weekly_box_master 키움 모의투자 안전장치 · 포지션 격리 셀프테스트]")
+    print("=" * 72)
+    for k, ok in checks.items():
+        print(f"  - {k:<30}: {'PASS' if ok else 'FAIL'}")
+
+    bal = details.get("mock_balance")
+    if bal:
+        print("-" * 72)
+        print(f"  [모의계좌 실조회 (DRY-RUN · 주문 0건)] 서버: {bal['base_url']}")
+        print(
+            f"  예수금(주문가능): {bal['cash_krw']:,}원 | 총평가자산: {bal['total_equity_krw']:,}원 | "
+            f"계좌 보유: {bal['account_holdings_count']}종목"
+        )
+        print(
+            f"  주봉마스터 장부({bal['ledger_path']}): {bal['weekly_master_positions_count']}종목 | "
+            f"타전략 격리 보호: {bal['foreign_holdings_count']}종목 {bal['foreign_tickers']}"
+        )
+
+    sz = details.get("sizing_sample", {})
+    sl = details.get("slot_limit_sample", {})
+    iso = details.get("isolation_sample", {})
+    print("-" * 72)
+    print(
+        f"  [750만 원 수량 계산] {sz.get('ticker')} @ {sz.get('price', 0):,}원 -> "
+        f"{sz.get('calc_qty', 0):,}주 (예상 {sz.get('estimated_total_krw', 0):,}원 / 한도 {sz.get('per_stock_limit_krw', 0):,}원) | "
+        f"초과주문: {sz.get('over_budget_status')}"
+    )
+    print(
+        f"  [2종목 / 1,500만 원 한도] 보유 {sl.get('held_count', 0)}/2종목 "
+        f"(합계 {sl.get('total_invested_krw', 0):,}원 / 한도 {sl.get('strategy_limit_krw', 0):,}원) | "
+        f"3번째 매수: {sl.get('third_order_status')}"
+    )
+    print(
+        f"  [타전략 포지션 격리] 단타종목 감지={iso.get('foreign_tickers_detected')} | "
+        f"단타매도={iso.get('foreign_sell_status')} | 공유종목 초과매도={iso.get('shared_oversell_status')} | "
+        f"주봉마스터 보유분 매도={iso.get('own_qty_sell_status')}"
+    )
+    print("=" * 72)
+    if not res["all_passed"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    _cli_main()

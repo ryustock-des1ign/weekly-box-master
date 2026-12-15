@@ -13,6 +13,16 @@ REPORTS_DIR = PROJECT_ROOT / "reports"
 LOGS_DIR = PROJECT_ROOT / "logs"
 HOLDINGS_CSV_PATH = PROJECT_ROOT / "holdings.csv"
 ENV_FILE_PATH = PROJECT_ROOT / ".env"
+WEEKLY_MASTER_POSITIONS_PATH = LOGS_DIR / "weekly_master_positions.json"
+
+# 키움 모의투자(MODE=MOCK 전용) 자금 배정 · 포지션 격리 · 이중 안전잠금 정책
+STRATEGY_ID_WEEKLY_MASTER = "weekly_box_master"
+MOCK_ALLOWED_MODE = "MOCK"
+MOCK_ALLOWED_BASE_URL = "https://mockapi.kiwoom.com"
+MOCK_STRATEGY_BUDGET_KRW = 15_000_000       # 전략 배정 총액: 1,500만 원
+MOCK_PER_STOCK_BUDGET_KRW = 7_500_000       # 종목당 투자금: 750만 원
+MOCK_MAX_CONCURRENT_POSITIONS = 2           # 최대 동시 보유 종목: 2종목 (750만 x 2 = 1,500만 한도)
+MOCK_POSITION_WEIGHT_PCT = 50.0             # 전략 배정 총액 대비 종목당 비중 (50%)
 
 # 기존 프로젝트 캐시 경로 (읽기 전용 복사 원본 — 절대 수정하지 않음)
 LEGACY_BREAKOUT_CACHE_DIR = Path(r"C:\Users\user\Desktop\weekly_box_breakout\data_cache")
@@ -117,4 +127,21 @@ class MasterConfig:
     allowed_markets: tuple[str, ...] = field(default_factory=lambda: ("KOSPI", "KOSDAQ"))
 
 
+@dataclass(frozen=True)
+class MockTradingConfig:
+    """키움 모의투자(MODE=MOCK 전용) 자금 배정·포지션 격리·이중 안전잠금 설정."""
+
+    strategy_id: str = STRATEGY_ID_WEEKLY_MASTER
+    allowed_mode: str = MOCK_ALLOWED_MODE
+    allowed_base_url: str = MOCK_ALLOWED_BASE_URL
+    live_order_blocked: bool = True
+    strategy_budget_krw: int = MOCK_STRATEGY_BUDGET_KRW
+    per_stock_budget_krw: int = MOCK_PER_STOCK_BUDGET_KRW
+    max_concurrent_positions: int = MOCK_MAX_CONCURRENT_POSITIONS
+    position_weight_pct: float = MOCK_POSITION_WEIGHT_PCT
+    isolate_strategy_positions: bool = True
+    positions_ledger_path: Path = WEEKLY_MASTER_POSITIONS_PATH
+
+
 DEFAULT_CONFIG = MasterConfig()
+DEFAULT_MOCK_TRADING_CONFIG = MockTradingConfig()
