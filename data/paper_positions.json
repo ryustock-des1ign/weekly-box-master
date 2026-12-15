@@ -1,8 +1,8 @@
 {
   "schema_version": "1.0",
-  "updated_at_kst": "2026-12-15 16:55:43 KST",
+  "updated_at_kst": "2026-12-15 21:40:44 KST",
   "last_run_date": "2026-12-15",
-  "broker_mode": "kiwoom_mock_live",
+  "broker_mode": "kiwoom_mock_dry_run",
   "live_order_blocked": true,
   "account": {
     "initial_capital_krw": 15000000,
@@ -30,7 +30,7 @@
   "positions": [],
   "last_day_events": {
     "date": "2026-12-15",
-    "execution_mode": "mock-live",
+    "execution_mode": "dry-run",
     "friday_flow_executed": false,
     "new_entries": [],
     "gap_skipped": [],
