@@ -96,7 +96,15 @@ jobs:
           auth_res = adapter.authenticate()
           print(f"[AUTH OK] server={auth_res['server']} expires_at={auth_res.get('expires_at', '')}")
           PY
+- name: Download data_cache from Release (v1-cache)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p data_cache
+          gh release download v1-cache -p "*.zip" -D /tmp --clobber
+          unzip -oq /tmp/*.zip -d .
 
+      - name: Refresh local weekly cache if stale (for Friday scan)
       - name: Refresh local weekly cache if stale (for Friday scan)
         run: |
           python - <<'PY'
