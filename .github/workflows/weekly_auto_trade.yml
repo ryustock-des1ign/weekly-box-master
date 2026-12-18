@@ -96,7 +96,8 @@ jobs:
           auth_res = adapter.authenticate()
           print(f"[AUTH OK] server={auth_res['server']} expires_at={auth_res.get('expires_at', '')}")
           PY
-            - name: Download data_cache from Release (v1-cache)
+
+      - name: Download data_cache from Release (v1-cache)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -104,7 +105,6 @@ jobs:
           gh release download v1-cache -p "*.zip" -D /tmp --clobber
           unzip -oq /tmp/*.zip -d .
 
-      - name: Refresh local weekly cache if stale (for Friday scan)
       - name: Refresh local weekly cache if stale (for Friday scan)
         run: |
           python - <<'PY'
@@ -127,12 +127,15 @@ jobs:
           this_mon = now_ts - timedelta(days=now_ts.weekday())
           last_fri = this_mon + timedelta(days=4) - timedelta(days=7)
 
-          uni_df, _ = load_live_filtered_universe(config=DEFAULT_CONFIG, offline=False, cache_dir=DATA_CACHE_DIR)
-          weekly_all, wpath = load_weekly_universe_cache(
+          _u_res = load_live_filtered_universe(config=DEFAULT_CONFIG, offline=False, cache_dir=DATA_CACHE_DIR)
+          uni_df = _u_res[0] if isinstance(_u_res, tuple) else _u_res
+          _w_res = load_weekly_universe_cache(
               config=DEFAULT_CONFIG,
               cache_dir=DATA_CACHE_DIR,
               max_workers=4,
           )
+          weekly_all = _w_res[0] if isinstance(_w_res, tuple) else _w_res
+          wpath = _w_res[1] if isinstance(_w_res, tuple) and len(_w_res) >= 2 else cache_path
           update_weekly_cache_if_stale(
               weekly_all=weekly_all,
               universe_codes=uni_df["code"].astype(str).str.zfill(6).tolist(),
@@ -190,6 +193,7 @@ jobs:
             data/paper_positions.json
             logs/paper_ledger_weekly.csv
             logs/kiwoom_api.log
+            logs/paper_error.log
           if-no-files-found: ignore
           retention-days: 30
 
