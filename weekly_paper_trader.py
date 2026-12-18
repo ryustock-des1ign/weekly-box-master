@@ -293,8 +293,8 @@ class PaperPosition:
 class WeeklyPaperTrader:
     """
     주봉 박스상단 3-섹션 가상매매(모의매매) 계좌·시뮬레이션 엔진.
-    - 정확 원화 회계 정합성 보장: 모든 포지션 청산 시 cash == initial_capital + sum(ledger 원화순손익) (±0원)
-    - 브로커 어댑터(PaperBrokerAdapter / KiwoomApiAdapter) 분리
+- 정확 원화 회계 정합성 보장: 모든 포지션 청산 시 cash == initial_capital + sum(ledger 원화순손익) (±0원)
+- 브로커 어댑터(PaperBrokerAdapter / KiwoomApiAdapter) 분리
     """
 
     def __init__(
@@ -388,8 +388,8 @@ class WeeklyPaperTrader:
     def evaluate_gap_filter(self, signal_close: float, entry_open: float) -> tuple[bool, float, str]:
         """
         1단계 실패 분석 기반 시가 갭 필터:
-          - 익영업일 시가가 전일(신호일) 종가 대비 +3.0% 이상 -> 진입 보류 (GAP_SKIPPED)
-          - 익영업일 시가가 전일(신호일) 종가 대비 -1.5% 이하 -> 진입 보류 (GAP_SKIPPED)
+- 익영업일 시가가 전일(신호일) 종가 대비 +3.0% 이상 -> 진입 보류 (GAP_SKIPPED)
+- 익영업일 시가가 전일(신호일) 종가 대비 -1.5% 이하 -> 진입 보류 (GAP_SKIPPED)
         반환: (통과 여부, gap_pct, 사유)
         """
         if signal_close <= 0 or entry_open <= 0:
@@ -1566,8 +1566,8 @@ def run_daily_paper_session(
 ) -> dict[str, Any]:
     """
     운영 가상매매 일일 갱신(또는 깨끗한 초기화) 및 순백색 리포트 생성.
-    - reset_clean=True: 최신 영업일 기준으로 3,000만 원 현금 100%, 0포지션, 빈 원장으로 깨끗하게 초기화
-    - reset_clean=False: 기존 포지션/원장 로드 후 last_run_date 이후 신규 영업일만 순차 반영 (중복실행 멱등성·초고속 패스)
+- reset_clean=True: 최신 영업일 기준으로 3,000만 원 현금 100%, 0포지션, 빈 원장으로 깨끗하게 초기화
+- reset_clean=False: 기존 포지션/원장 로드 후 last_run_date 이후 신규 영업일만 순차 반영 (중복실행 멱등성·초고속 패스)
     """
     t0 = time.perf_counter()
     pt_cfg = load_paper_trading_config(rules_json_path)
@@ -1702,8 +1702,8 @@ def wait_until_kst_time(
 ) -> dict[str, Any]:
     """
     GitHub Actions 등 스케줄러가 평일 15:05경 미리 기동됐을 때 KST 15:15 정각까지 안전하게 대기한다.
-      - 이미 목표 시각 이후이거나 주말이면 즉시 반환 (대기 0초).
-      - 남은 대기 시간이 max_wait_minutes(기본 30분)를 초과하면 무한 대기 방지를 위해 즉시 반환.
+- 이미 목표 시각 이후이거나 주말이면 즉시 반환 (대기 0초).
+- 남은 대기 시간이 max_wait_minutes(기본 30분)를 초과하면 무한 대기 방지를 위해 즉시 반환.
     """
     get_now = now_fn or (lambda: datetime.now(KST))
     do_sleep = sleep_fn or time.sleep
@@ -1776,8 +1776,8 @@ def combine_daily_cache_with_realtime_bar(
 ) -> pd.DataFrame:
     """
     로컬 일봉 캐시 DataFrame에 당일 15:15 키움 실시간 OHLCV를 인메모리 임시 결합한다.
-    - 디스크 data_cache는 절대 수정/재수집하지 않는다.
-    - Volume=0 / O=H=L=C 가짜 봉 / 거래정지 / 장전(PREOPEN) / 주말 봉은 원천 차단한다.
+- 디스크 data_cache는 절대 수정/재수집하지 않는다.
+- Volume=0 / O=H=L=C 가짜 봉 / 거래정지 / 장전(PREOPEN) / 주말 봉은 원천 차단한다.
     """
     cols = ["open", "high", "low", "close", "volume", "trade_value"]
     base = (
@@ -1919,9 +1919,9 @@ def sync_trader_with_mock_account(
     동기화한다.
 
     타 전략(daily_rebound_3m_scanner 등) 격리 보장:
-      - 계좌(kt00018)에 존재하더라도 weekly_master_positions.json에 미등록된 종목은
+- 계좌(kt00018)에 존재하더라도 weekly_master_positions.json에 미등록된 종목은
         절대 trader.positions에 편입하지 않는다 (매도 대상 원천 제외).
-      - 동일 종목을 타 전략과 함께 보유해도 weekly_master_positions.json 수량을 초과해
+- 동일 종목을 타 전략과 함께 보유해도 weekly_master_positions.json 수량을 초과해
         부풀리지 않으며, 전략 배정 총액(1,500만 원) 한도 내에서 가용 예산을 산출한다.
     """
     balance = broker.get_account_balance()
@@ -2076,9 +2076,9 @@ def evaluate_intraday_take_profit_orders(
     """
     [평일(월~금) 15:15 익절 감시]
     optimal_trading_rules.json 기준:
-      - 섹션 1: +15% 도달 시 보유 수량 50% 분할매도 (action_type="PARTIAL_TP")
-      - 섹션 2: +40% 도달 시 전량매도 (action_type="FULL_EXIT")
-      - 섹션 3: +30% 도달 시 전량매도 (action_type="FULL_EXIT")
+- 섹션 1: +15% 도달 시 보유 수량 50% 분할매도 (action_type="PARTIAL_TP")
+- 섹션 2: +40% 도달 시 전량매도 (action_type="FULL_EXIT")
+- 섹션 3: +30% 도달 시 전량매도 (action_type="FULL_EXIT")
     """
     order_logs: list[dict[str, Any]] = []
     exits: list[dict[str, Any]] = []
@@ -2248,8 +2248,8 @@ def evaluate_friday_stop_orders(
     [금요일 15:15 이후 주봉 손절 & 시간손절]
       1) 금요일 15:15 현재가 < 주봉 박스 상단선(UP) -> 전량 매도
       2) 시간손절:
-         - 섹션 1: 12주 경과 & 수익률 < +3% -> 전량 매도
-         - 섹션 2: 8주 경과 & 수익률 < 0% -> 전량 매도
+- 섹션 1: 12주 경과 & 수익률 < +3% -> 전량 매도
+- 섹션 2: 8주 경과 & 수익률 < 0% -> 전량 매도
       3) 최대 보유 기간(20주) 만기 -> 전량 매도
     """
     closed_set = set(simulated_closed or set())
@@ -2397,7 +2397,7 @@ def scan_friday_realtime_signals_with_kiwoom(
     if universe_df_override is not None:
         universe_df = universe_df_override.copy()
     else:
-        universe_df, _ = load_live_filtered_universe(
+        universe_df, *_ = load_live_filtered_universe(
             config=config,
             offline=False,
             cache_dir=cache_dir,
@@ -2420,7 +2420,7 @@ def scan_friday_realtime_signals_with_kiwoom(
     if weekly_map_override is not None:
         weekly_map = weekly_map_override
     else:
-        weekly_all, _ = load_weekly_universe_cache(
+        weekly_all, *_ = load_weekly_universe_cache(
             config=config,
             cache_dir=cache_dir,
             keep_recent_weeks=WEEKLY_RECENT_WEEKS,
@@ -2701,12 +2701,12 @@ def execute_friday_new_buys(
 ) -> dict[str, Any]:
     """
     [금요일 15:15 이후 신규 자동 매수 — 전략 격리 자금 배정 기준]
-      - 전략 배정 총액: 15,000,000원 (1,500만 원)
-      - 종목당 투자금: 7,500,000원 (750만 원, 주문 수량 자동 계산)
-      - 최대 동시 보유 종목: 2종목 (750만 원 × 2 = 1,500만 원 한도 초과 시 신규 매수 차단)
-      - 보유 슬롯·투자금 집계는 오직 weekly_master_positions.json(주봉 마스터 전용 장부) 기준만 사용한다.
-      - dry-run: 주문 수량·금액 계산 및 시뮬레이션 로그 기록
-      - mock-live: 키움 모의투자 서버(mockapi.kiwoom.com)로 매수 주문 전송 + 전용 장부(logs/weekly_master_positions.json) 등록
+- 전략 배정 총액: 15,000,000원 (1,500만 원)
+- 종목당 투자금: 7,500,000원 (750만 원, 주문 수량 자동 계산)
+- 최대 동시 보유 종목: 2종목 (750만 원 × 2 = 1,500만 원 한도 초과 시 신규 매수 차단)
+- 보유 슬롯·투자금 집계는 오직 weekly_master_positions.json(주봉 마스터 전용 장부) 기준만 사용한다.
+- dry-run: 주문 수량·금액 계산 및 시뮬레이션 로그 기록
+- mock-live: 키움 모의투자 서버(mockapi.kiwoom.com)로 매수 주문 전송 + 전용 장부(logs/weekly_master_positions.json) 등록
     """
     closed_set = set(simulated_closed or set())
     rem_cash = max(0, int(available_cash_krw))
@@ -2935,15 +2935,15 @@ def run_plan_b_mock_session(
 ) -> dict[str, Any]:
     """
     B안 자동매매 통합 실행기 (키움 모의투자 REST API 연동 · MODE=MOCK 전용):
-      - 자금 배정: 전략 총액 15,000,000원 / 종목당 7,500,000원 / 최대 동시 보유 2종목
-      - 포지션 격리: 오직 logs/weekly_master_positions.json에 등록된 주봉 마스터 종목만 관리·매도
-      - 평일(월~금) 15:15 실행: 모의계좌 잔고 동기화 + 주봉 마스터 보유 종목 실시간 익절 감시
-      - 금요일(또는 주 마지막 영업일) 15:15 이후 실행:
+- 자금 배정: 전략 총액 15,000,000원 / 종목당 7,500,000원 / 최대 동시 보유 2종목
+- 포지션 격리: 오직 logs/weekly_master_positions.json에 등록된 주봉 마스터 종목만 관리·매도
+- 평일(월~금) 15:15 실행: 모의계좌 잔고 동기화 + 주봉 마스터 보유 종목 실시간 익절 감시
+- 금요일(또는 주 마지막 영업일) 15:15 이후 실행:
           1) 주봉 마스터 보유 종목 실시간 익절 감시 (섹션1 +15% 50%분할 / 섹션2 +40% / 섹션3 +30%)
           2) 주봉 마스터 보유 종목 주봉 박스 상단선(UP) 손절 & 시간손절 (섹션1 12주<+3%, 섹션2 8주<0%)
           3) 1단계 사전 후보 당일 15:15 실시간 OHLCV 결합 -> 이번 주 주봉 완성 -> 섹션 1·2·3 검색
           4) 주봉 마스터 잔여 슬롯(최대 2종목)·종목당 750만 원(총액 1,500만 원 한도)으로 신규 자동 매수
-      - 결과는 logs/weekly_master_positions.json, data/paper_positions.json, logs/paper_ledger_weekly.csv,
+- 결과는 logs/weekly_master_positions.json, data/paper_positions.json, logs/paper_ledger_weekly.csv,
         순백색 대시보드 reports/latest_weekly_paper_report.html에 자동 기록.
     """
     t0 = time.perf_counter()
