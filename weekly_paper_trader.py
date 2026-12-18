@@ -2397,11 +2397,12 @@ def scan_friday_realtime_signals_with_kiwoom(
     if universe_df_override is not None:
         universe_df = universe_df_override.copy()
     else:
-        universe_df, *_ = load_live_filtered_universe(
+        _u_res = load_live_filtered_universe(
             config=config,
             offline=False,
             cache_dir=cache_dir,
         )
+        universe_df = _u_res[0] if isinstance(_u_res, tuple) else _u_res
     valid_codes = set(universe_df["code"].astype(str).str.zfill(6).tolist())
     name_map = dict(zip(universe_df["code"].astype(str).str.zfill(6), universe_df["name"]))
     market_map = dict(zip(universe_df["code"].astype(str).str.zfill(6), universe_df["market"]))
@@ -2420,13 +2421,14 @@ def scan_friday_realtime_signals_with_kiwoom(
     if weekly_map_override is not None:
         weekly_map = weekly_map_override
     else:
-        weekly_all, *_ = load_weekly_universe_cache(
+        _w_res = load_weekly_universe_cache(
             config=config,
             cache_dir=cache_dir,
             keep_recent_weeks=WEEKLY_RECENT_WEEKS,
             columns=WEEKLY_REQUIRED_COLS,
             max_workers=io_workers,
         )
+        weekly_all = _w_res[0] if isinstance(_w_res, tuple) else _w_res
         weekly_map = split_weekly_universe_to_map(weekly_all)
         del weekly_all
 
