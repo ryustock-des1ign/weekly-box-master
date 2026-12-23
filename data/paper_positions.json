@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
-  "updated_at_kst": "2026-12-22 16:02:50 KST",
-  "last_run_date": "2026-12-22",
+  "updated_at_kst": "2026-12-23 16:01:42 KST",
+  "last_run_date": "2026-12-23",
   "broker_mode": "kiwoom_mock_live",
   "live_order_blocked": true,
   "account": {
@@ -29,7 +29,7 @@
   },
   "positions": [],
   "last_day_events": {
-    "date": "2026-12-22",
+    "date": "2026-12-23",
     "execution_mode": "mock-live",
     "friday_flow_executed": false,
     "new_entries": [],
@@ -68,6 +68,13 @@
     },
     {
       "date": "2026-12-22",
+      "equity_krw": 15000000,
+      "cash_krw": 15000000,
+      "positions_count": 0,
+      "drawdown_pct": 0.0
+    },
+    {
+      "date": "2026-12-23",
       "equity_krw": 15000000,
       "cash_krw": 15000000,
       "positions_count": 0,
